@@ -1,87 +1,105 @@
+<div align="center">
+
 # muse-weixin-bridge
 
-把微信接进 Muse 的独立桥接：扫码绑定微信 ClawBot 后，你可以在微信里
-直接和你的 Muse（小布丁）聊天，Muse 也能往微信发文本、图片和文件。
+**把微信接进 Muse —— 在微信里和你的 AI 聊天**
 
-不依赖 OpenClaw 或其插件。协议依据腾讯
-[Tencent/openclaw-weixin](https://github.com/Tencent/openclaw-weixin)
-公开的 iLink 后端协议文档（MIT），代码为独立实现。
+[![Node.js](https://img.shields.io/badge/node-%3E%3D22-brightgreen)](https://nodejs.org)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-> 非官方项目，与腾讯、Meta 无关。扫码绑定的是微信 ClawBot，
-> 不是接管你的个人微信号。目前只支持私聊。
+</div>
 
-## 功能
+扫码绑定微信 ClawBot 后，你的 Muse 就住进了微信：
 
-- ✅ 二维码登录（生成 PNG，微信扫码确认，含过期刷新、重定向、PIN）
-- ✅ 长轮询收消息（getUpdates，游标持久化、消息去重）
-- ✅ 发文本（带 context_token 回复）
-- ✅ 发图片 / 发文件（getuploadurl → AES-128-ECB 加密 → 微信 CDN →
-  image_item / file_item）
-- ✅ 只处理登录本人的消息，其他人消息只记录不回复
-- ✅ 队列模式：入站消息写入 `.state/inbox.jsonl`，由外部 agent
-  （如 Muse 的 hook）唤醒处理后再通过 CLI 回复
-- 🚧 媒体接收（入站图片/文件下载解密）、typing 状态
+- 💬 在微信里直接和 Muse 对话，不用切换 App
+- 🖼️ Muse 可以往微信发图片和文件，处理完的结果随手转发
+- 🔌 独立实现，不依赖任何插件框架，一个 Node 进程搞定
 
 ## 快速开始
 
 需要 Node.js ≥ 22。
 
 ```bash
+git clone https://github.com/loong0306/muse-weixin-bridge.git
+cd muse-weixin-bridge
 npm install
-node src/cli.mjs login     # 生成 .state/login-qr.png，用微信扫码确认
-node src/cli.mjs run       # 长轮询监听
-node src/cli.mjs status
+
+node src/cli.mjs login   # 生成二维码图片，用微信扫码确认
+node src/cli.mjs run     # 开始监听
 ```
 
-发送消息（userId 从 `.state/account.json` 的 `ilinkUserId` 读取）：
+登录二维码保存在 `.state/login-qr.png`。绑定的是微信 ClawBot，
+不是接管你的个人微信号。
+
+## 用法
 
 ```bash
-node src/cli.mjs send <userId> 你好
-node src/cli.mjs send-image <userId> ./photo.jpg
-node src/cli.mjs send-file <userId> ./report.pdf
+node src/cli.mjs login                     # 扫码登录
+node src/cli.mjs run                       # 长轮询监听
+node src/cli.mjs status                    # 查看登录状态
+node src/cli.mjs send <userId> <文本>       # 发文本
+node src/cli.mjs send-image <userId> <路径> # 发图片
+node src/cli.mjs send-file <userId> <路径>  # 发文件
 ```
 
-## 两种回复模式
+`userId` 是登录后 `.state/account.json` 里的 `ilinkUserId`。
 
-`run` 命令由环境变量 `REPLY_MODE` 控制：
+## 回复模式
+
+监听进程由环境变量 `REPLY_MODE` 控制：
 
 | 模式 | 行为 |
 | --- | --- |
-| `echo`（默认） | 回声测试：收到文本原样回一句，验证收发闭环 |
-| `queue` | 只把入站消息追加到 `.state/inbox.jsonl`，不自动回复 |
+| `echo`（默认） | 回声测试，验证收发闭环 |
+| `queue` | 入站消息写入 `.state/inbox.jsonl`，由外部 agent 处理后通过 CLI 回复 |
 
-队列模式是给 agent 用的：外部进程轮询 `inbox.jsonl`，发现新消息后
-生成回复，再调用 `node src/cli.mjs send <from> <回复>` 发回微信。
-在 Muse 里可以用一个 10 秒轮询的 hook 实现唤醒，
-示例见 [`examples/muse-hook.md`](examples/muse-hook.md)。
+`queue` 模式是为 agent 设计的：外部进程轮询 `inbox.jsonl`，
+发现新消息后生成回复，再调用 `send` 发回微信。
+在 Muse 中用 hook 实现唤醒的示例见
+[examples/muse-hook.md](examples/muse-hook.md)。
 
-## 状态文件（.state/，勿提交 git）
+## 工作原理
+
+```
+微信 ClawBot ──iLink 长轮询──▶ bridge ──inbox.jsonl──▶ Muse
+     ▲                                                    │
+     └──────────── send / send-image / send-file ◀────────┘
+```
+
+- 收消息：`getUpdates` 长轮询，游标持久化，消息去重，
+  只处理登录本人的消息
+- 发文本：`sendMessage`，携带入站消息的 `context_token`
+- 发图片/文件：`getUploadUrl` 取上传地址 → AES-128-ECB 加密 →
+  上传微信 CDN → `sendMessage` 发送 `image_item` / `file_item`
+
+协议依据腾讯 [openclaw-weixin](https://github.com/Tencent/openclaw-weixin)
+公开的 iLink 后端协议文档独立实现。
+
+## 状态文件
+
+运行时状态在 `.state/` 目录（已 gitignore）：
 
 | 文件 | 内容 |
 | --- | --- |
-| `account.json` | 登录凭证（含 bot_token，权限 0600） |
-| `sync.json` | getUpdates 游标 + 每个用户的最新 context_token |
-| `inbox.jsonl` | 入站消息记录（含 context_token） |
-| `login-qr.png` | 登录二维码（登录后可删） |
+| `account.json` | 登录凭证（0600） |
+| `sync.json` | 轮询游标与 context_token |
+| `inbox.jsonl` | 入站消息记录 |
 
-⚠️ `.state/` 里有能冒充你的 bot 发消息的凭证，绝对不要外发、
-不要提交到 git。`.gitignore` 已默认忽略它。
+请妥善保管 `.state/`，不要提交到 git 或分享给他人。
 
-## 协议要点（踩过的坑）
+## Roadmap
 
-- `channel_version` 必须以 openclaw-weixin 三段版本打头、自有版本放
-  后缀，如 `3.0.1/muse-weixin-bridge-0.1.0`，否则后台识别失败。
-- `bot_agent` 是 UA 风格自报标识，只用于日志归因。
-- `message_id` 等是 uint64，JSON 解析前要引用为字符串防精度丢失。
-- 发图片/文件时 `media.aes_key` 是 `base64(ASCII hex key)`，
-  不是 `base64(原始 key 字节)`。
-- getUpdates 返回 -14 表示会话失效，需要重新登录。
+- [ ] 媒体接收（入站图片/文件下载解密）
+- [ ] typing 状态
+- [ ] 语音消息
 
-## 测试
+## 开发
 
 ```bash
 npm test
 ```
+
+欢迎 Issue 和 PR。
 
 ## License
 
