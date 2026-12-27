@@ -1,7 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
-import { extractInbound, MessageType } from "./client.mjs";
+import { MessageState, MessageType } from "./client.mjs";
+import { parseItems } from "./content.mjs";
 import { BridgeError, checkResponse, NotSent, diagnostic } from "./errors.mjs";
 import { alive, update } from "./state.mjs";
+import { requireActive } from "./session.mjs";
 
 export const LEASE_MS = 5 * 60_000;
 const MAX_ATTEMPTS = 3;
@@ -29,29 +31,56 @@ export function ingest(data, response, userId, mode, now = Date.now()) {
   const seen = new Set(data.seen);
   const active = new Set(data.jobs.map(j => j.messageId));
   const accepted = [];
+  let rejected = 0;
+  let context;
   for (const msg of response.msgs ?? []) {
     if (msg?.message_type !== MessageType.USER || msg.from_user_id !== userId || msg.group_id) continue;
+    if (msg.message_state === MessageState.NEW || msg.message_state === MessageState.GENERATING ||
+        (Array.isArray(msg.item_list) && msg.item_list.some(i => i?.is_completed === false))) continue;
+    let content;
+    try {
+      if (msg.message_id != null && !["string", "number"].includes(typeof msg.message_id)) {
+        throw new BridgeError("消息 ID 无效");
+      }
+      if (msg.message_state != null && msg.message_state !== MessageState.FINISH) throw new BridgeError("消息状态异常");
+      content = parseItems(msg.item_list);
+    } catch (error) {
+      if (!(error instanceof BridgeError)) throw error;
+      rejected++;
+      continue;
+    }
     const messageId = inboundId(msg);
     if (seen.has(messageId) || active.has(messageId)) continue;
-    const { text, media } = extractInbound(msg);
     const contextToken = typeof msg.context_token === "string" ? msg.context_token : null;
-    if (contextToken) data.context = contextToken;
-    const job = { messageId, from: userId, at: new Date(now).toISOString(), text, media, contextToken,
+    if (contextToken) context = contextToken;
+    const job = { messageId, from: userId, at: new Date(now).toISOString(), ...content, contextToken,
       state: "pending", attempts: 0 };
     seen.add(messageId);
     accepted.push(job);
-    if (mode === "queue") data.jobs.push(job);
   }
+  if (mode === "queue" && accepted.length) {
+    const jobs = data.jobs.concat(accepted);
+    if (jobs.length > 1000 || Buffer.byteLength(JSON.stringify(jobs)) > 16 * 1024 * 1024) {
+      throw new BridgeError("待办已达容量限制，请先处理积压消息");
+    }
+    data.jobs = jobs;
+  }
+  if (rejected) {
+    data.rejectedMessages = (data.rejectedMessages ?? 0) + rejected;
+    data.lastRejectedAt = new Date(now).toISOString();
+  }
+  if (context) data.context = context;
   const cursor = response.get_updates_buf;
   if (typeof cursor === "string" && cursor.trim()) data.cursor = cursor;
   data.seen = [...seen].slice(-SEEN_LIMIT);
   daily(data, now).received += accepted.length;
-  data.health = { lastPollAt: new Date(now).toISOString(), failures: 0 };
+  if (!(data.health.pausedUntil > now)) data.health = { failures: 0 };
+  data.health.lastPollAt = new Date(now).toISOString();
   return accepted;
 }
 
 function postpone(job, now) {
-  job.state = job.attempts >= MAX_ATTEMPTS ? "failed" : "pending";
+  job.state = job.protected ? "unknown" : job.attempts >= MAX_ATTEMPTS ? "failed" : "pending";
   if (job.state === "pending") job.retryAt = now + 10_000 * job.attempts;
   delete job.claim;
   delete job.until;
@@ -68,15 +97,20 @@ export function recover(data, now = Date.now()) {
   }
 }
 
-export function publicJob({ messageId, at, text, media, state, attempts, retryAt, until }) {
-  return { messageId, at, text, media, state, attempts, retryAt, until };
+export function publicJob({ messageId, at, text, media, state, attempts, retryAt, until, attachments, quote, protected: marked }) {
+  const files = attachments?.map(({ kind, name, downloadable, durationMs, transcript }, index) =>
+    ({ index, kind, name, downloadable, durationMs, transcript }));
+  return { messageId, at, text, media, state, attempts, retryAt, until, quote, attachments: files, protected: marked };
 }
 
 export function claimNext(data, now = Date.now()) {
+  data.lastHookAt = new Date(now).toISOString();
+  if (data.health.pausedUntil > now) return null;
   recover(data, now);
   if (data.jobs.some(j => ["claimed", "sending"].includes(j.state))) return null;
-  const job = data.jobs.find(j => j.state === "pending" && !(j.retryAt > now));
-  if (!job) return null;
+  const job = data.jobs.find(j => j.state === "pending");
+  if (!job || job.retryAt > now) return null;
+  data.lastClaimAt = data.lastHookAt;
   job.state = "claimed";
   job.attempts++;
   job.claim = randomUUID();
@@ -94,6 +128,7 @@ function find(data, id) {
 function finish(data, job) {
   data.jobs.splice(data.jobs.indexOf(job), 1);
   daily(data).replied++;
+  data.lastReplyAt = new Date().toISOString();
 }
 
 export function resolve(data, id, decision) {
@@ -104,6 +139,7 @@ export function resolve(data, id, decision) {
   if (decision !== "retry") throw new BridgeError("请指定 sent 或 retry");
   job.state = "pending";
   job.attempts = 0;
+  delete job.protected;
   delete job.retryAt;
 }
 
@@ -114,6 +150,16 @@ export function owned(data, id, claim, action, now = Date.now()) {
     throw new BridgeError("领取凭证不符或已过期，请勿继续处理");
   }
   if (action === "release") return postpone(job, now);
+  if (action === "protect") {
+    requireActive(data, now);
+    job.protected = true;
+    job.until = now + LEASE_MS;
+    return;
+  }
+  if (action === "inspect") {
+    requireActive(data, now);
+    return job;
+  }
   if (action === "renew") {
     job.until = now + LEASE_MS;
     return;
@@ -127,6 +173,7 @@ export function owned(data, id, claim, action, now = Date.now()) {
 export async function reply(a, id, claim, send) {
   const job = await update(a, data => {
     const now = Date.now();
+    requireActive(data, now);
     recover(data, now);
     const current = find(data, id);
     if (claim) {

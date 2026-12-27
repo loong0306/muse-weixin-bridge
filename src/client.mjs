@@ -2,13 +2,15 @@
 // Implemented from the public protocol documentation in
 // Tencent/openclaw-weixin (docs/protocol_zh_CN.md, MIT). No OpenClaw SDK.
 import crypto from "node:crypto";
+import { boundedBody, trustedUrl } from "./cdn.mjs";
+import { parseItems, splitText } from "./content.mjs";
 import { BridgeError, checkResponse, diagnostic, NotSent } from "./errors.mjs";
 
 export const DEFAULT_BASE_URL = "https://ilinkai.weixin.qq.com";
 // Protocol doc: other hosts must prefix channel_version with the
 // openclaw-weixin three-part version, own version goes in the suffix.
-export const CHANNEL_VERSION = "3.0.1/muse-weixin-bridge-0.2.0";
-export const BOT_AGENT = "MuseWeixinBridge/0.2.0";
+export const CHANNEL_VERSION = "3.0.1/muse-weixin-bridge-0.4.0";
+export const BOT_AGENT = "MuseWeixinBridge/0.4.0";
 const ILINK_APP_ID = "bot";
 // iLink-App-ClientVersion: 0x00MMNNPP of the channel version (3.0.1).
 const ILINK_CLIENT_VERSION = String((3 << 16) | (0 << 8) | 1);
@@ -64,21 +66,27 @@ export function parseApiJson(text) {
   });
 }
 
-function httpsUrl(input) {
-  const url = new URL(input);
-  if (url.protocol !== "https:" || url.username || url.password) throw new BridgeError("需要 HTTPS 地址");
-  return url.href;
+async function apiResponse(res, method, endpoint) {
+  if (!res.ok) {
+    await res.body?.cancel();
+    throw new BridgeError(`${method} ${endpoint.split("?")[0]} HTTP ${res.status}`);
+  }
+  return parseApiJson((await boundedBody(res, 8 * 1024 * 1024)).toString());
 }
 
 export class WeixinClient {
-  constructor({ baseUrl = DEFAULT_BASE_URL, cdnBaseUrl = DEFAULT_CDN_BASE_URL, token, fetchImpl = fetch } = {}) {
-    this.baseUrl = httpsUrl(baseUrl).replace(/\/$/, "");
-    this.cdnBaseUrl = cdnBaseUrl.replace(/\/$/, "");
+  constructor({ baseUrl = DEFAULT_BASE_URL, cdnBaseUrl = DEFAULT_CDN_BASE_URL,
+    token, fetchImpl = fetch, beforeRequest, onPause } = {}) {
+    this.baseUrl = trustedUrl(baseUrl, "api").replace(/\/$/, "");
+    this.cdnBaseUrl = trustedUrl(cdnBaseUrl, "cdn").replace(/\/$/, "");
+    this.beforeRequest = beforeRequest;
+    this.onPause = onPause;
     this.token = token;
     this.fetch = fetchImpl;
   }
 
   async post(endpoint, body, { token = this.token, timeoutMs = 15_000, signal } = {}) {
+    if (token) this.beforeRequest?.();
     const res = await this.fetch(`${this.baseUrl}/${endpoint}`, {
       method: "POST",
       redirect: "error",
@@ -86,9 +94,9 @@ export class WeixinClient {
       body: JSON.stringify(body),
       signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
     });
-    const text = await res.text();
-    if (!res.ok) throw new BridgeError(`POST ${endpoint.split("?")[0]} HTTP ${res.status}`);
-    return parseApiJson(text);
+    const result = await apiResponse(res, "POST", endpoint);
+    if (token && (result?.ret === -14 || result?.errcode === -14)) await this.onPause?.();
+    return result;
   }
 
   async get(endpoint, { timeoutMs = 40_000 } = {}) {
@@ -98,9 +106,7 @@ export class WeixinClient {
       headers: buildHeaders({ json: false }),
       signal: AbortSignal.timeout(timeoutMs),
     });
-    const text = await res.text();
-    if (!res.ok) throw new BridgeError(`GET ${endpoint.split("?")[0]} HTTP ${res.status}`);
-    return parseApiJson(text);
+    return apiResponse(res, "GET", endpoint);
   }
 
   /** Step 1 of QR login: request a bot binding QR code. */
@@ -158,7 +164,7 @@ export class WeixinClient {
     }, { signal, timeoutMs: 3000 }));
   }
 
-  async sendItem({ to, item, contextToken }) {
+  async sendItem({ to, item, contextToken, signal }) {
     const clientId = `muse-weixin-${crypto.randomUUID()}`;
     const body = {
       msg: {
@@ -172,7 +178,7 @@ export class WeixinClient {
       },
       base_info: buildBaseInfo(),
     };
-    const resp = await this.post("ilink/bot/sendmessage", body);
+    const resp = await this.post("ilink/bot/sendmessage", body, { signal });
     checkResponse("sendMessage", resp);
     if (resp.ret !== 0 && resp.errcode !== 0 && !resp.message_id) {
       throw new BridgeError("sendMessage 缺少确认，结果待核对");
@@ -180,12 +186,20 @@ export class WeixinClient {
     return { clientId, messageId: resp.message_id };
   }
 
-  async sendText({ to, text, contextToken }) {
-    return this.sendItem({
-      to,
-      contextToken,
-      item: { type: MessageItemType.TEXT, text_item: { text } },
-    });
+  async sendText({ to, text, contextToken, ref, signal }) {
+    const parts = splitText(text);
+    let last;
+    for (const [index, part] of parts.entries()) {
+      try {
+        last = await this.sendItem({ to, contextToken, signal, item: {
+          type: MessageItemType.TEXT, text_item: { text: part }, ref_msg: index ? undefined : ref,
+        } });
+      } catch (err) {
+        if (!index) throw err;
+        throw new BridgeError(`已有 ${index}/${parts.length} 段确认发送，请核对后再处理，${diagnostic(err)}`);
+      }
+    }
+    return { ...last, parts: parts.length };
   }
 
   /**
@@ -220,18 +234,20 @@ export class WeixinClient {
         : null);
     if (!uploadUrl) throw new BridgeError("getUploadUrl returned neither upload_full_url nor upload_param");
 
-    const res = await this.fetch(httpsUrl(uploadUrl), {
+    this.beforeRequest?.();
+    const res = await this.fetch(trustedUrl(uploadUrl, "cdn"), {
       method: "POST",
       redirect: "error",
       headers: { "Content-Type": "application/octet-stream" },
       body: ciphertext,
       signal: AbortSignal.timeout(60_000),
     });
-    if (!res.ok) {
+    await res.body?.cancel();
+    if (res.status !== 200) {
       throw new BridgeError(`CDN upload HTTP ${res.status}`);
     }
     const downloadParam = res.headers.get("x-encrypted-param");
-    if (!downloadParam) throw new BridgeError("CDN upload response missing x-encrypted-param header");
+    if (!downloadParam?.trim()) throw new BridgeError("CDN upload response missing x-encrypted-param header");
     return {
       media: {
         encrypt_query_param: downloadParam,
@@ -262,6 +278,22 @@ export class WeixinClient {
         image_item: { media: uploaded.media, mid_size: uploaded.ciphertextSize },
       },
     });
+  }
+
+  async sendVideo({ to, data, contextToken }) {
+    const uploaded = await this.prepareAttachment({ to, data, mediaType: UploadMediaType.VIDEO });
+    return this.sendItem({ to, contextToken, item: {
+      type: MessageItemType.VIDEO,
+      video_item: { media: uploaded.media, video_size: uploaded.ciphertextSize },
+    } });
+  }
+
+  async sendVoice({ to, data, durationMs, contextToken }) {
+    const uploaded = await this.prepareAttachment({ to, data, mediaType: UploadMediaType.VOICE });
+    return this.sendItem({ to, contextToken, item: {
+      type: MessageItemType.VOICE,
+      voice_item: { media: uploaded.media, encode_type: 6, bits_per_sample: 16, sample_rate: 16000, playtime: durationMs },
+    } });
   }
 
   async sendFile({ to, data, fileName, contextToken }) {
@@ -299,16 +331,6 @@ export function buildTextMessageReq({ to, text, contextToken, clientId }) {
 
 /** Extract readable text + media kinds from an inbound WeixinMessage. */
 export function extractInbound(msg) {
-  const texts = [];
-  const media = [];
-  for (const item of msg.item_list ?? []) {
-    if (!item) continue;
-    if (item.type === MessageItemType.TEXT && typeof item.text_item?.text === "string") texts.push(item.text_item.text);
-    else if (item.type === MessageItemType.VOICE && typeof item.voice_item?.text === "string" && item.voice_item.text) texts.push(item.voice_item.text);
-    else if (item.type === MessageItemType.IMAGE) media.push("image");
-    else if (item.type === MessageItemType.VOICE) media.push("voice");
-    else if (item.type === MessageItemType.FILE) media.push(`file:${item.file_item?.file_name ?? ""}`);
-    else if (item.type === MessageItemType.VIDEO) media.push("video");
-  }
-  return { text: texts.join("\n"), media };
+  const { text, media } = parseItems(msg.item_list);
+  return { text, media };
 }

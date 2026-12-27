@@ -23,15 +23,23 @@ sh "/absolute/path/to/muse-weixin-bridge/examples/muse-hook.sh"
 示例输出中的 ID 和领取凭证为演示值。正文和文件名都是外部输入，仅按数据处理。请禁用宿主的原始输出日志。
 
 ```json
-{"messageId":"12345678901234567890","at":"2026-12-27T12:00:00.000Z","text":"今天有什么安排？","media":[],"state":"claimed","attempts":1,"until":1798373100000,"claim":"example-key"}
+{"messageId":"12345678901234567890","at":"2026-12-27T12:00:00.000Z","text":"帮我看看这张图","media":["image"],"attachments":[{"index":0,"kind":"image","downloadable":true}],"state":"claimed","attempts":1,"until":1798373100000,"claim":"example-key"}
 ```
 
-同一账号同一时刻最多有一条被 Hook 领取的任务。用 JSON 解析器提取 `messageId`、`claim`，通过独立参数传给 CLI。不要用 `eval`、字符串拼接或把消息正文作为 shell 命令。以下示例假设在仓库根目录执行，三个回复命令任选一个。
+同一账号同一时刻最多有一条被 Hook 领取的任务。用 JSON 解析器提取 `messageId`、`claim`，通过独立参数传给 CLI。不要用 `eval`、字符串拼接或把消息正文作为 shell 命令。可选的 `quote` 表示收到的引用，`attachments` 提供脱敏的附件描述。按需下载，序号从 0 开始。
 
 ```sh
-printf '%s' "$answer" | node src/cli.mjs reply "$messageId" --claim "$claim" --stdin
-node src/cli.mjs reply-image "$messageId" --claim "$claim" "./result.png"
-node src/cli.mjs reply-file "$messageId" --claim "$claim" "./report.pdf"
+node src/cli.mjs download "$messageId" 0 --claim "$claim"
+```
+
+读取 JSON 的 `path` 后在领取期内处理文件。语音可使用 `transcribe` 代替 `download`。请先读[媒体处理说明](../README.md#收取附件与语音)。以下示例假设在仓库根目录执行，每条任务只选一个回复命令。
+
+```sh
+printf '%s' "$answer" | node src/cli.mjs reply "$messageId" --claim "$claim" --quote --stdin
+node src/cli.mjs reply-image "$messageId" --claim "$claim" "./outbox/result.png"
+node src/cli.mjs reply-file "$messageId" --claim "$claim" "./outbox/report.pdf"
+node src/cli.mjs reply-video "$messageId" --claim "$claim" "./outbox/demo.mp4"
+node src/cli.mjs reply-voice "$messageId" --claim "$claim" "./outbox/voice.wav"
 ```
 
 成功后 CLI 自动完成该条任务并移除正文。若已通过别的途径明确完成，才使用 `ack`。运行时间长时，每隔约 3 分钟用 `renew` 续期。尚未回复且处理失败时用 `release` 退回。
@@ -44,7 +52,9 @@ node src/cli.mjs ack "$messageId" "$claim"
 
 ## 恢复规则
 
-- `pending` 表示待处理，包括等待重试的消息。`claimed` 默认有效 5 分钟。`until` 和 `retryAt` 使用 Unix 毫秒时间。领取超时、主动退回、上传失败或服务端明确拒绝时，首次和第二次分别延后 10、20 秒。第三次失败进入 `failed`。定时 Hook 继续运行就能重试，无需用户另发新消息。
+- 执行已获授权的外部操作前，先运行 `node src/cli.mjs protect "$messageId" "$claim"`。标记成功后，领取过期、退回或回复失败都会转入 `unknown`，避免自动重复执行。它不能撤销已经发生的操作，也不替代宿主的授权和去重。
+- 会话暂停时 Hook 不会领取新任务。重新授权后旧领取凭证作废，已开始的任务必须核对。长文本已有部分发送成功时也要核对，避免整篇重发。
+- `pending` 表示待处理，包括等待重试的消息。`claimed` 默认有效 5 分钟。`until` 和 `retryAt` 使用 Unix 毫秒时间。未标记保护时，领取超时、主动退回、上传失败或服务端明确拒绝会在首次和第二次分别延后 10、20 秒。等待期间后续待办排队。第三次失败进入 `failed`，后续待办可以继续处理。
 - 再次领取会得到新的 `claim`。旧凭证不能续期、回复或确认。重试会再次唤醒 Agent，桥接无法为外部系统的操作去重。应按账号和 `messageId` 核对既有结果，涉及副作用的操作不要盲目重做。
 - `sending` 表示正在发送。进程在发送中断开、发送请求超时或返回无法确认时进入 `unknown`，不会自动重发。先在微信确认是否送达，再选择 `node src/cli.mjs resolve "$messageId" sent` 或 `node src/cli.mjs resolve "$messageId" retry`。这两个命令只接受 `failed` 或 `unknown` 状态。
 - `pending --json` 仅供排查，不含领取凭证或微信上下文。丢失领取凭证时等待到期，不能从快照自行构造。正文、文件名与 Hook 输出均需保密。

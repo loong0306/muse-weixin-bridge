@@ -15,7 +15,7 @@ import {
 
 test("channel_version follows protocol prefix rule", () => {
   assert.match(CHANNEL_VERSION, /^3\.0\.1\//);
-  assert.equal(buildBaseInfo().bot_agent, "MuseWeixinBridge/0.2.0");
+  assert.equal(buildBaseInfo().bot_agent, "MuseWeixinBridge/0.4.0");
 });
 
 test("headers carry ilink auth fields", () => {
@@ -59,7 +59,7 @@ test("client posts to ilink endpoints with mocked fetch", async () => {
   const calls = [];
   const fetchImpl = async (url, opts) => {
     calls.push({ url, opts });
-    return { ok: true, text: async () => '{"ret":0,"msgs":[],"get_updates_buf":"buf2"}' };
+    return new Response('{"ret":0,"msgs":[],"get_updates_buf":"buf2"}');
   };
   const client = new WeixinClient({ token: "t", fetchImpl });
   const resp = await client.getUpdates("buf1");
@@ -67,7 +67,7 @@ test("client posts to ilink endpoints with mocked fetch", async () => {
   assert.match(calls[0].url, /ilink\/bot\/getupdates$/);
   const body = JSON.parse(calls[0].opts.body);
   assert.equal(body.get_updates_buf, "buf1");
-  assert.equal(body.base_info.bot_agent, "MuseWeixinBridge/0.2.0");
+  assert.equal(body.base_info.bot_agent, "MuseWeixinBridge/0.4.0");
 });
 
 test("aesEcbPaddedSize and encrypt roundtrip size", () => {
@@ -83,12 +83,12 @@ test("sendImage uploads encrypted media then sends image_item", async () => {
   const fetchImpl = async (url, opts) => {
     calls.push({ url, opts });
     if (url.includes("getuploadurl")) {
-      return { ok: true, text: async () => '{"ret":0,"upload_param":"UP"}', headers: new Headers() };
+      return new Response('{"ret":0,"upload_param":"UP"}');
     }
     if (url.includes("novac2c.cdn.weixin.qq.com")) {
-      return { ok: true, text: async () => "", headers: new Headers({ "x-encrypted-param": "DL" }) };
+      return new Response("", { headers: { "x-encrypted-param": "DL" } });
     }
-    return { ok: true, text: async () => '{"ret":0}', headers: new Headers() };
+    return new Response('{"ret":0}');
   };
   const client = new WeixinClient({ token: "t", fetchImpl });
   const data = Buffer.from("fake-jpeg-bytes");
@@ -127,17 +127,17 @@ test("sendFile sends file_item with string len", async () => {
   const fetchImpl = async (url, opts) => {
     calls.push({ url, opts });
     if (url.includes("getuploadurl")) {
-      return { ok: true, text: async () => '{"ret":0,"upload_full_url":"https://cdn.example.test/up"}', headers: new Headers() };
+      return new Response('{"ret":0,"upload_full_url":"https://test.cdn.weixin.qq.com/up"}');
     }
-    if (url.includes("cdn.example.test")) {
-      return { ok: true, text: async () => "", headers: new Headers({ "x-encrypted-param": "DL2" }) };
+    if (url.includes("test.cdn.weixin.qq.com")) {
+      return new Response("", { headers: { "x-encrypted-param": "DL2" } });
     }
-    return { ok: true, text: async () => '{"ret":0}', headers: new Headers() };
+    return new Response('{"ret":0}');
   };
   const client = new WeixinClient({ token: "t", fetchImpl });
   await client.sendFile({ to: "u1", data: Buffer.from("hello"), fileName: "a.txt", contextToken: "ctx" });
   assert.equal(JSON.parse(calls[0].opts.body).media_type, 3);
-  assert.equal(calls[1].url, "https://cdn.example.test/up");
+  assert.equal(calls[1].url, "https://test.cdn.weixin.qq.com/up");
   const item = JSON.parse(calls[2].opts.body).msg.item_list[0];
   assert.equal(item.type, 4);
   assert.equal(item.file_item.file_name, "a.txt");

@@ -6,6 +6,7 @@ import QRCode from "qrcode";
 import { WeixinClient, DEFAULT_BASE_URL } from "./client.mjs";
 import { BridgeError, checkResponse, diagnostic } from "./errors.mjs";
 import { atomicWrite, file, locked, setAccount, validateAccount } from "./state.mjs";
+import { runtime } from "./runtime.mjs";
 
 async function askPin() {
   if (!process.stdin.isTTY) throw new BridgeError("本次绑定需要 PIN，请在本地交互终端运行 login");
@@ -79,7 +80,11 @@ export async function login(old) {
             baseUrl: result.baseurl || DEFAULT_BASE_URL, loginAt: new Date().toISOString(),
           });
           new WeixinClient({ baseUrl: next.baseUrl }); // validate before replacing credentials
-          await locked(() => setAccount(next));
+          await locked(() => {
+            const current = runtime();
+            if (current.role !== "login" || current.pid !== process.pid) throw new BridgeError("登录进程已失效");
+            setAccount(next);
+          });
           console.log("登录成功，凭证已保存。运行 start 启动队列监听");
           return;
         }

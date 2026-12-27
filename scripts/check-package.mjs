@@ -14,7 +14,8 @@ assert.ok(CHANNEL_VERSION.endsWith("/muse-weixin-bridge-" + pkg.version));
 const expected = [
   "package.json", "LICENSE", "README.md", "SKILL.md", "CHANGELOG.md", "SECURITY.md",
   "examples/muse-hook.sh", "examples/muse-hook.md",
-  ...["cli", "client", "errors", "listener", "login", "queue", "runtime", "state", "status"]
+  ...["cdn", "cli", "client", "content", "errors", "listener", "login", "media", "queue", "runtime",
+    "schedule", "session", "state", "status", "voice"]
     .map(module => "src/" + module + ".mjs"),
 ];
 assert.deepEqual(pack.files.map(f => f.path).sort(), expected.sort());

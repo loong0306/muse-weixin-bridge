@@ -1,57 +1,63 @@
 #!/usr/bin/env node
 import fs from "node:fs";
-import path from "node:path";
-import { WeixinClient } from "./client.mjs";
+import { clientFor, requireActive } from "./session.mjs";
+import { quotedReply, validateText, MAX_TEXT_BYTES } from "./content.mjs";
+import { outboundMedia, retrieve } from "./media.mjs";
+import { addSchedule, changeSchedule, listSchedules, tick } from "./schedule.mjs";
 import { BridgeError, diagnostic } from "./errors.mjs";
-import { account, file, init, locked, setAccount, update } from "./state.mjs";
+import { account, init, update } from "./state.mjs";
 import { claimNext, owned, publicJob, recover, reply, resolve } from "./queue.mjs";
-import { exclusive, modeFor, runtime, start, stop } from "./runtime.mjs";
+import { exclusive, logout, modeFor, runtime, start, stop } from "./runtime.mjs";
 import { login } from "./login.mjs";
 import { listen } from "./listener.mjs";
 import { report } from "./status.mjs";
 
-const help = `muse-weixin-bridge 0.2.0
+const help = `muse-weixin-bridge 0.4.0
   login | logout                    扫码登录或移除本机凭证
   run                               前台回声测试，REPLY_MODE=queue 切换到队列
   start | stop | restart            管理后台监听，默认使用 queue
   status | doctor [--json]          查看进程、收发统计和轮询健康状态
   pending [--json]                  查看当前账号的未完成消息
   hook [--ensure-running]           领取一条，空闲时不输出
-  reply <id> [--claim <key>] <文本或 --stdin>
-  reply-image | reply-file <id> [--claim <key>] <路径>
+  reply <id> [--claim <key>] [--quote | --native-quote] <文本或 --stdin>
+  reply-image | reply-file | reply-video <id> [--claim <key>] <outbox 文件>
+  reply-voice <id> [--claim <key>] [--native] <outbox WAV 或 SILK>
+  download <id> <附件序号> --claim <key> [--raw]
+  transcribe <id> <语音附件序号> --claim <key>
+  protect <id> <key>                在执行外部操作前阻止自动重做
   ack | release | renew <id> <key>  确认、退回或续期已领取的消息
   resolve <id> sent|retry           人工核对发送或处理结果
   send <@me 或 userId> <文本或 --stdin>
-  send-image | send-file <@me 或 userId> <路径>`;
+  send-image | send-file | send-video <@me 或 userId> <outbox 文件>
+  send-voice <@me 或 userId> [--native] <outbox WAV 或 SILK>
+  schedule add <带时区的 ISO 时间> [--every 1h] <文本或 --stdin>
+  schedule list [--text] | schedule cancel <计划 ID>
+  schedule tick | schedule resolve <计划 ID> sent|retry`;
 
 function requireArgs(ok) {
   if (!ok) throw new BridgeError("参数错误，运行 --help 查看用法");
 }
 
-function payload(kind, words) {
-  if (kind === "text") {
-    const text = words.length === 1 && words[0] === "--stdin" ? fs.readFileSync(0, "utf8") : words.join(" ");
-    if (!text.trim()) throw new BridgeError("不能发送空文本");
-    return { text };
+function readText(words) {
+  if (words.length === 1 && words[0] === "--stdin") {
+    const buffer = Buffer.alloc(MAX_TEXT_BYTES + 1);
+    let size = 0;
+    while (size < buffer.length) {
+      const n = fs.readSync(0, buffer, size, buffer.length - size, null);
+      if (n === 0) break;
+      size += n;
+    }
+    return validateText(buffer.toString("utf8", 0, size));
   }
-  requireArgs(words.length === 1 && words[0]);
-  const source = fs.realpathSync(words[0]);
-  const relative = path.relative(fs.realpathSync(file(".")), source);
-  if (!relative.startsWith(".." + path.sep) && !path.isAbsolute(relative)) {
-    throw new BridgeError("禁止发送桥接状态文件");
-  }
-  const stat = fs.statSync(source);
-  if (!stat.isFile() || stat.size === 0 || stat.size > 50 * 1024 * 1024) {
-    throw new BridgeError("请选择非空的普通文件，桥接本地限制为 50 MiB");
-  }
-  return { data: fs.readFileSync(source), fileName: path.basename(source) };
+  requireArgs(!words[0]?.startsWith("--"));
+  return validateText(words.join(" "));
 }
 
 async function outgoing(command, [id, ...words]) {
   requireArgs(id);
   const [operation, kind = "text"] = command.split("-");
   const a = account();
-  const client = new WeixinClient({ baseUrl: a.baseUrl, token: a.botToken });
+  const client = clientFor(a);
   let claim;
   if (operation === "reply" && words[0] === "--claim") {
     words.shift();
@@ -61,20 +67,62 @@ async function outgoing(command, [id, ...words]) {
   if (operation === "send" && id !== "@me" && id !== a.ilinkUserId) {
     throw new BridgeError("仅支持向登录本人发送");
   }
-  const content = payload(kind, words);
-  const deliver = ({ contextToken }) => {
-    const params = { to: a.ilinkUserId, contextToken, ...content };
-    if (kind === "file") return client.sendFile(params);
+  const quote = kind === "text" && operation === "reply" &&
+    ["--quote", "--native-quote"].includes(words[0]) && words.shift();
+  const native = kind === "voice" && words[0] === "--native";
+  if (native) words.shift();
+  if (kind !== "text") requireArgs(words.length === 1 && words[0]);
+  const content = kind === "text" ? { text: readText(words) } : await outboundMedia(kind, words[0], native);
+  const deliver = job => {
+    const params = { to: a.ilinkUserId, contextToken: job.contextToken, ...content };
+    if (kind === "voice" && native) return client.sendVoice(params);
+    if (kind === "file" || kind === "voice") return client.sendFile(params);
     if (kind === "image") return client.sendImage(params);
+    if (kind === "video") return client.sendVideo(params);
+    if (quote) Object.assign(params, quotedReply(job, content.text, quote === "--native-quote"));
     return client.sendText(params);
   };
   if (operation === "send") {
-    const contextToken = await update(a, data => data.context);
+    const contextToken = await update(a, data => {
+      requireActive(data);
+      return data.context;
+    });
     await deliver({ contextToken });
   } else {
     await reply(a, id, claim, deliver);
   }
-  console.log("已发送");
+  console.log(native || quote === "--native-quote" ? "接口已确认，请在手机核对原生展示" : "已发送");
+}
+
+async function schedule([action, arg, ...rest]) {
+  const a = account();
+  if (action === "add") {
+    let every;
+    if (rest[0] === "--every") {
+      rest.shift();
+      every = rest.shift();
+      requireArgs(every);
+    }
+    const text = readText(rest);
+    const task = await update(a, data => addSchedule(data, arg, every, text));
+    return console.log(JSON.stringify(task));
+  }
+  if (action === "list") {
+    requireArgs(!rest.length && (arg === undefined || arg === "--text"));
+    return console.log(JSON.stringify(await update(a, data => listSchedules(data, arg === "--text"))));
+  }
+  if (action === "tick") {
+    requireArgs(arg === undefined);
+    const result = await tick(a);
+    if (result && result.state !== "sent") process.exitCode = 1;
+    return console.log(JSON.stringify(result));
+  }
+  if (action === "cancel") {
+    requireArgs(arg && !rest.length);
+    return update(a, data => changeSchedule(data, arg, "cancel"));
+  }
+  requireArgs(action === "resolve" && arg && rest.length === 1 && ["sent", "retry"].includes(rest[0]));
+  return update(a, data => changeSchedule(data, arg, rest[0]));
 }
 
 async function hook(watchdog) {
@@ -94,18 +142,26 @@ async function main([command, ...args]) {
   init();
   const [arg, key] = args;
   const none = args.length === 0;
-  if (["send", "send-file", "send-image", "reply", "reply-file", "reply-image"].includes(command)) {
+  if (/^(?:send|reply)(?:-(?:image|file|voice|video))?$/.test(command)) {
     return outgoing(command, args);
   }
   switch (command) {
+    case "schedule":
+      return schedule(args);
+    case "download":
+    case "transcribe": {
+      const raw = command === "download" && args.length === 5 && args[4] === "--raw";
+      requireArgs((args.length === 4 || raw) && /^\d{1,2}$/.test(key) && args[2] === "--claim" && args[3]);
+      const result = await retrieve(account(), arg, Number(key), args[3], { transcribe: command === "transcribe", raw });
+      return console.log(JSON.stringify(result));
+    }
     case "login":
       requireArgs(none);
       return exclusive("login", login);
     case "logout":
       requireArgs(none);
-      await stop();
-      await exclusive("logout", () => locked(() => setAccount(null)));
-      return console.log("本地凭证已移除，保留分账号存放的未完成任务和进度");
+      if (await logout()) console.error("进程控制文件损坏，凭证已移除，请核对本机进程并备份 runtime.json");
+      return console.log("本地凭证已移除，分账号保留未完成任务、定时计划、进度和历史备份");
     case "run": {
       requireArgs(none || (args.length === 1 && arg === "--watchdog"));
       const mode = modeFor(command);
@@ -138,6 +194,7 @@ async function main([command, ...args]) {
     case "hook":
       requireArgs(none || (args.length === 1 && arg === "--ensure-running"));
       return hook(!none);
+    case "protect":
     case "renew":
     case "release":
     case "ack":

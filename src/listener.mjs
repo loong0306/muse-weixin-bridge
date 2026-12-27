@@ -1,10 +1,11 @@
-import { WeixinClient } from "./client.mjs";
+import { clientFor, pause, PAUSE_MS } from "./session.mjs";
 import { BridgeError, checkResponse, diagnostic, Rejected } from "./errors.mjs";
 import { daily, ingest, recover } from "./queue.mjs";
 import { readData, update } from "./state.mjs";
 import { stopController } from "./runtime.mjs";
+import { runSchedules } from "./schedule.mjs";
 
-export const PAUSE_MS = 60 * 60_000;
+export { PAUSE_MS };
 
 function sleep(ms, signal) {
   return new Promise(resolve => {
@@ -60,17 +61,17 @@ export function pollFailure(data, error, now = Date.now()) {
   health.failures++;
   health.error = diagnostic(error);
   health.lastFailureAt = new Date(now).toISOString();
-  const pause = error instanceof Rejected && error.paused;
-  const wait = pause ? PAUSE_MS : health.failures >= 3 ? 30_000 : 2000;
-  health.retryAt = now + wait;
-  return wait;
+  if (error instanceof Rejected && error.paused) pause(data, now);
+  health.retryAt = Math.max(health.pausedUntil ?? 0, now + (health.failures >= 3 ? 30_000 : 2000));
+  return health.retryAt - now;
 }
 
 export async function listen(a, mode) {
-  const client = new WeixinClient({ baseUrl: a.baseUrl, token: a.botToken });
+  const client = clientFor(a);
   const controller = stopController();
   const signal = controller.signal;
   const typing = typingIndicator(client, a, signal);
+  let scheduler;
   let timeout = 45_000;
   try {
     const initial = await update(a, data => {
@@ -83,15 +84,25 @@ export async function listen(a, mode) {
     if (!signal.aborted) {
       await client.notifyStart(signal).catch(e => log("启动通知失败，" + diagnostic(e)));
     }
+    if (mode === "queue") scheduler = runSchedules(a, signal, sleep, log);
     while (!signal.aborted) {
       const started = Date.now();
       let response;
+      let jobs;
       try {
         response = checkResponse("getUpdates", await client.getUpdates(cursor, timeout, signal));
         if (response.msgs != null && !Array.isArray(response.msgs)) throw new BridgeError("消息列表无效");
         if (response.ret === undefined && !Array.isArray(response.msgs) && !response.get_updates_buf) {
           throw new BridgeError("轮询结果缺少确认");
         }
+        if (signal.aborted) break;
+        const batch = await update(a, data => {
+          recover(data);
+          const accepted = ingest(data, response, a.ilinkUserId, mode);
+          return { accepted, cursor: data.cursor };
+        });
+        jobs = batch.accepted;
+        cursor = batch.cursor;
       } catch (e) {
         if (signal.aborted) break;
         const wait = await update(a, data => pollFailure(data, e));
@@ -103,12 +114,6 @@ export async function listen(a, mode) {
       if (Number.isFinite(response.longpolling_timeout_ms)) {
         timeout = Math.min(90_000, Math.max(10_000, response.longpolling_timeout_ms + 5000));
       }
-      const jobs = await update(a, data => {
-        recover(data);
-        const accepted = ingest(data, response, a.ilinkUserId, mode);
-        cursor = data.cursor;
-        return accepted;
-      });
       if (!jobs.length) {
         // Some gateways immediately return empty polls rather than waiting.
         const remaining = started + 250 - Date.now();
@@ -124,7 +129,7 @@ export async function listen(a, mode) {
         if (signal.aborted) break;
         try {
           await client.sendText({
-            to: a.ilinkUserId, contextToken: job.contextToken,
+            to: a.ilinkUserId, contextToken: job.contextToken, signal,
             text: "回声测试：" + (job.text || job.media.join("、") || "收到一条消息"),
           });
         } catch (err) {
@@ -136,6 +141,6 @@ export async function listen(a, mode) {
     }
   } finally {
     controller.dispose();
-    await Promise.all([typing.join(), client.notifyStop().catch(e => log("停止通知失败，" + diagnostic(e)))]);
+    await Promise.all([scheduler, typing.join(), client.notifyStop().catch(e => log("停止通知失败，" + diagnostic(e)))]);
   }
 }

@@ -10,6 +10,35 @@ export const file = name => path.join(root, name);
 const accounts = file("accounts");
 const accountFile = file("account.json");
 const inbox = file("inbox.jsonl");
+const mediaDir = file("media");
+const cacheKey = claim => createHash("sha256").update(claim).digest("hex");
+
+function ensureMediaDir() {
+  fs.mkdirSync(mediaDir, { recursive: true, mode: 0o700 });
+  const info = fs.lstatSync(mediaDir);
+  if (!info.isDirectory() || (process.platform !== "win32" && (info.mode & 0o077))) {
+    throw new BridgeError("请检查私有媒体目录及权限");
+  }
+}
+
+export function saveMedia(claim, index, extension, bytes) {
+  ensureMediaDir();
+  const target = path.join(mediaDir, cacheKey(claim) + "-" + index + "." + extension);
+  atomicWrite(target, bytes);
+  return target;
+}
+
+// Only remove files created by this bridge. Discard expired downloads even
+// after a process crash, on the next queue update or change of account.
+function pruneMedia(jobs) {
+  if (!fs.existsSync(mediaDir)) return;
+  ensureMediaDir();
+  const keep = new Set(jobs.filter(j => j.claim && j.until > Date.now()).map(j => cacheKey(j.claim)));
+  for (const name of fs.readdirSync(mediaDir)) {
+    const match = /^([a-f0-9]{64})-\d+\.(?:bin|jpg|png|gif|webp|mp4|wav)$/.exec(name);
+    if (match && !keep.has(match[1])) fs.rmSync(path.join(mediaDir, name), { force: true });
+  }
+}
 
 export function init() {
   fs.mkdirSync(root, { recursive: true, mode: 0o700 });
@@ -116,14 +145,33 @@ function dataFile(a) {
   return path.join(accounts, createHash("sha256").update(key).digest("hex") + ".json");
 }
 
+function validSchedule(task) {
+  return typeof task?.id === "string" && task.id.length > 0 &&
+    typeof task.text === "string" && task.text.trim() &&
+    Number.isSafeInteger(task.due) && task.due > 0 && task.due < 8640000000000000 &&
+    (task.everyMs === 0 || (Number.isSafeInteger(task.everyMs) && task.everyMs >= 60_000 && task.everyMs <= 365 * 86400_000)) &&
+    (task.retryAt === undefined || (Number.isSafeInteger(task.retryAt) && task.retryAt > 0)) &&
+    Number.isInteger(task.attempts) && task.attempts >= 0 &&
+    ["pending", "sending", "unknown", "failed", "missed"].includes(task.state);
+}
+
 export function readData(a) {
   const data = readJson(dataFile(a), {
     version: 2, cursor: "", seen: [], jobs: [], health: { failures: 0 },
   });
   if (data?.version !== 2 || typeof data.cursor !== "string" || !Array.isArray(data.seen) ||
-      !Array.isArray(data.jobs) || !data.health || data.jobs.some(j => j.from !== a.ilinkUserId)) {
+      !Array.isArray(data.jobs) || !data.health || data.jobs.some(j => j?.from !== a.ilinkUserId) ||
+      (data.schedules !== undefined && (!Array.isArray(data.schedules) ||
+        !data.schedules.every(validSchedule) || new Set(data.schedules.map(task => task.id)).size !== data.schedules.length))) {
     throw new BridgeError("队列格式异常，已停止处理");
   }
+  // 0.2 stored an hour-long session pause in the same field as short network retries.
+  const { health } = data;
+  if (!health.pausedUntil && health.retryAt > Date.now() &&
+      (health.error?.includes?.("(-14)") || health.retryAt - Date.parse(health.lastFailureAt) > 30_000)) {
+    health.pausedUntil = health.retryAt;
+  }
+  data.schedules ??= [];
   return data;
 }
 
@@ -161,37 +209,51 @@ export function prepare() {
 }
 
 export function setAccount(next) {
-  prepare();
-  if (next) {
-    validateAccount(next);
-    const data = readData(next);
-    // A fresh grant ends the old session's backoff. Keep its cursor and work.
-    data.health = { failures: 0 };
-    writeJson(dataFile(next), data);
-    fs.rmSync(inbox, { force: true });
-    writeJson(accountFile, next);
-    snapshot(data);
-  } else {
-    fs.rmSync(inbox, { force: true });
+  if (!next) {
+    // Local revocation must not depend on parsing credentials or the queue.
     fs.rmSync(accountFile, { force: true });
+    if (fs.existsSync(accounts)) fs.rmSync(inbox, { force: true });
+    pruneMedia([]);
+    return;
+  }
+  prepare();
+  validateAccount(next);
+  const data = readData(next);
+  for (const task of [...data.jobs, ...data.schedules]) {
+    if (!["claimed", "sending"].includes(task.state)) continue;
+    task.state = "unknown";
+    delete task.claim;
+    delete task.until;
+    delete task.pid;
+  }
+  data.health = { failures: 0 };
+  writeJson(dataFile(next), data);
+  fs.rmSync(inbox, { force: true });
+  pruneMedia([]);
+  writeJson(accountFile, { ...next, grantId: randomUUID() });
+  snapshot(data);
+}
+
+export function assertGrant(a) {
+  const control = readJson(file("runtime.json"), {});
+  if (control.role !== "run" && alive(control.pid)) throw new BridgeError("正在切换账号，请稍后重试");
+  const current = account();
+  if (current.grantId !== a.grantId || current.botToken !== a.botToken || dataFile(current) !== dataFile(a)) {
+    throw new BridgeError("登录身份已变更，请重新执行");
   }
 }
 
 export async function update(a, change, { refresh = false } = {}) {
   return locked(() => {
     prepare();
-    const control = readJson(file("runtime.json"), {});
-    if (control.role !== "run" && alive(control.pid)) throw new BridgeError("正在切换账号，请稍后重试");
-    const current = account();
-    if (current.botToken !== a.botToken || dataFile(current) !== dataFile(a)) {
-      throw new BridgeError("登录身份已变更，请重新执行");
-    }
+    assertGrant(a);
     const data = readData(a);
     const before = JSON.stringify(data);
     const jobs = JSON.stringify(data.jobs);
     const result = change(data);
     if (JSON.stringify(data) !== before) writeJson(dataFile(a), data);
     if (refresh || JSON.stringify(data.jobs) !== jobs) snapshot(data);
+    pruneMedia(data.jobs);
     return result;
   });
 }
