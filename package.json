@@ -1,0 +1,29 @@
+{
+  "dependencies": {
+    "qrcode": "^1.5.4"
+  },
+  "description": "Standalone Weixin iLink bridge for Muse (clean-room implementation from the public protocol docs)",
+  "engines": {
+    "node": ">=22"
+  },
+  "name": "muse-weixin-bridge",
+  "scripts": {
+    "login": "node src/cli.mjs login",
+    "run": "node src/cli.mjs run",
+    "status": "node src/cli.mjs status",
+    "test": "node --test test/client.test.mjs",
+    "send": "node src/cli.mjs send"
+  },
+  "type": "module",
+  "version": "0.1.0",
+  "license": "MIT",
+  "keywords": [
+    "weixin",
+    "wechat",
+    "ilink",
+    "clawbot",
+    "muse",
+    "bridge",
+    "chatbot"
+  ]
+}

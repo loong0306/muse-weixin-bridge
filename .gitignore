@@ -1,0 +1,5 @@
+node_modules/
+.state/
+*.log
+*.bak-*
+.DS_Store
