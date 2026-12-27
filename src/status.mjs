@@ -1,0 +1,62 @@
+import fs from "node:fs";
+import { account, file, readData } from "./state.mjs";
+import { daily, recover } from "./queue.mjs";
+import { runtime } from "./runtime.mjs";
+
+export function inspect() {
+  const a = account(false);
+  const state = runtime();
+  const data = a && readData(a);
+  const running = Boolean(state.pid && state.role === "run");
+  const issues = [];
+  if (!a) issues.push("本地无有效凭证，请运行 login");
+  if (!running) issues.push("监听未运行");
+  if (state.pid && state.stopping) issues.push("正在停止");
+  const health = data?.health ?? {};
+  const counts = { pending: 0, claimed: 0, sending: 0, unknown: 0, failed: 0 };
+  if (data) {
+    recover(data);
+    for (const job of data.jobs) counts[job.state]++;
+  }
+  if (running && (!health.lastPollAt || health.lastPollAt < state.startedAt)) {
+    issues.push("本次启动后尚未成功轮询");
+  } else if (running && Date.now() - Date.parse(health.lastPollAt) > 120_000) {
+    issues.push("上次成功轮询已超过两分钟");
+  }
+  if (health.failures) issues.push("请检查轮询错误和重试时间");
+  if (counts.unknown || counts.failed) issues.push("有待核对的消息，请运行 pending");
+  if (a && process.platform !== "win32" && (fs.statSync(file("account.json")).mode & 0o077)) {
+    issues.push("account.json 权限过宽，请设置为 0600");
+  }
+  const oldestAt = data?.jobs[0]?.at ?? null;
+  return {
+    node: process.version, loggedInLocally: Boolean(a), running, pid: running ? state.pid : null,
+    mode: running ? state.mode : null, startedAt: running ? state.startedAt : null,
+    watchdogEnabled: Boolean(state.watch), lastPollAt: health.lastPollAt ?? null,
+    failures: health.failures ?? 0, lastError: health.error ?? null,
+    retryAt: health.retryAt ? new Date(health.retryAt).toISOString() : null,
+    today: daily(data ?? {}), counts, oldestAt, legacyBackup: fs.existsSync(file("legacy-v1")), issues,
+  };
+}
+
+export function report(doctor, json) {
+  const s = inspect();
+  if (json) console.log(JSON.stringify(s));
+  else {
+    console.log([
+      `本地凭证    ${s.loggedInLocally ? "已保存" : "无"}    Node.js ${s.node}`,
+      `监听进程    ${s.running ? s.mode + " (PID " + s.pid + ")" : "未运行"}`,
+      `最近轮询    ${s.lastPollAt ?? "无"}    连续失败 ${s.failures} 次`,
+      `今日消息    收到 ${s.today.received}    已回复 ${s.today.replied}`,
+      `队列状态    等待 ${s.counts.pending}    已领取 ${s.counts.claimed}    发送中 ${s.counts.sending}`,
+      `人工核对    结果未知 ${s.counts.unknown}    失败 ${s.counts.failed}`,
+      s.oldestAt && "最早待办    " + s.oldestAt,
+      s.lastError && "最近错误    " + s.lastError,
+      s.retryAt && "下次重试    " + s.retryAt,
+      s.legacyBackup && "升级备份    请核对 legacy-v1 中的历史消息",
+      ...s.issues.map(issue => "提示        " + issue),
+      doctor && !s.issues.length && "本地检查通过",
+    ].filter(Boolean).join("\n"));
+  }
+  if (doctor && s.issues.length) process.exitCode = 1;
+}

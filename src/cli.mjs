@@ -1,281 +1,159 @@
 #!/usr/bin/env node
-// CLI: login | run | status | send <userId> <text...>
 import fs from "node:fs";
 import path from "node:path";
-import readline from "node:readline";
-import { fileURLToPath } from "node:url";
-import QRCode from "qrcode";
-import { WeixinClient, MessageType, extractInbound, DEFAULT_BASE_URL } from "./client.mjs";
+import { WeixinClient } from "./client.mjs";
+import { BridgeError, diagnostic } from "./errors.mjs";
+import { account, file, init, locked, setAccount, update } from "./state.mjs";
+import { claimNext, owned, publicJob, recover, reply, resolve } from "./queue.mjs";
+import { exclusive, modeFor, runtime, start, stop } from "./runtime.mjs";
+import { login } from "./login.mjs";
+import { listen } from "./listener.mjs";
+import { report } from "./status.mjs";
 
-const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-const STATE = path.join(ROOT, ".state");
-const ACCOUNT_FILE = path.join(STATE, "account.json");
-const SYNC_FILE = path.join(STATE, "sync.json");
-const INBOX_FILE = path.join(STATE, "inbox.jsonl");
-const QR_FILE = path.join(STATE, "login-qr.png");
+const help = `muse-weixin-bridge 0.2.0
+  login | logout                    扫码登录或移除本机凭证
+  run                               前台回声测试，REPLY_MODE=queue 切换到队列
+  start | stop | restart            管理后台监听，默认使用 queue
+  status | doctor [--json]          查看进程、收发统计和轮询健康状态
+  pending [--json]                  查看当前账号的未完成消息
+  hook [--ensure-running]           领取一条，空闲时不输出
+  reply <id> [--claim <key>] <文本或 --stdin>
+  reply-image | reply-file <id> [--claim <key>] <路径>
+  ack | release | renew <id> <key>  确认、退回或续期已领取的消息
+  resolve <id> sent|retry           人工核对发送或处理结果
+  send <@me 或 userId> <文本或 --stdin>
+  send-image | send-file <@me 或 userId> <路径>`;
 
-fs.mkdirSync(STATE, { recursive: true, mode: 0o700 });
+function requireArgs(ok) {
+  if (!ok) throw new BridgeError("参数错误，运行 --help 查看用法");
+}
 
-function log(...args) {
-  console.log(`[${new Date().toISOString()}]`, ...args);
-}
-function sleep(ms) {
-  return new Promise((r) => setTimeout(r, ms));
-}
-function saveJson(file, data) {
-  fs.writeFileSync(file, JSON.stringify(data, null, 2), { mode: 0o600 });
-  fs.chmodSync(file, 0o600);
-}
-function loadJson(file, fallback = null) {
-  try {
-    return JSON.parse(fs.readFileSync(file, "utf-8"));
-  } catch {
-    return fallback;
+function payload(kind, words) {
+  if (kind === "text") {
+    const text = words.length === 1 && words[0] === "--stdin" ? fs.readFileSync(0, "utf8") : words.join(" ");
+    if (!text.trim()) throw new BridgeError("不能发送空文本");
+    return { text };
   }
-}
-function loadAccount() {
-  const account = loadJson(ACCOUNT_FILE);
-  if (!account?.botToken) throw new Error("尚未登录，先运行: node src/cli.mjs login");
-  return account;
-}
-function clientFromAccount(account) {
-  return new WeixinClient({ baseUrl: account.baseUrl || DEFAULT_BASE_URL, token: account.botToken });
-}
-
-async function askPin() {
-  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-  const pin = await new Promise((r) => rl.question("手机上显示的 PIN 数字: ", r));
-  rl.close();
-  return pin.trim();
-}
-
-async function login() {
-  const existing = loadJson(ACCOUNT_FILE);
-  const localTokenList = existing?.botToken ? [existing.botToken] : [];
-  let client = new WeixinClient({});
-  let refreshes = 0;
-
-  for (;;) {
-    const qr = await client.fetchQRCode({ localTokenList });
-    if (!qr.qrcode || !qr.qrcode_img_content) throw new Error(`取二维码失败: ${JSON.stringify(qr)}`);
-    await QRCode.toFile(QR_FILE, qr.qrcode_img_content, { width: 640, margin: 2 });
-    log(`二维码已生成: ${QR_FILE}`);
-    log(`二维码链接: ${qr.qrcode_img_content}`);
-    log("请用微信扫码并确认授权，等待中…");
-
-    let verifyCode;
-    let scanned = false;
-    for (;;) {
-      let status;
-      try {
-        status = await client.pollQRStatus(qr.qrcode, verifyCode);
-      } catch (err) {
-        // Protocol doc: poll failure counts as "wait".
-        log(`轮询失败（按 wait 处理）: ${err.message}`);
-        await sleep(1000);
-        continue;
-      }
-      const s = status.status ?? "";
-      if (s.includes("need_verifycode")) {
-        verifyCode = await askPin();
-        continue;
-      }
-      verifyCode = undefined;
-      if (s === "wait") continue;
-      if (s === "scaned") {
-        if (!scanned) log("已扫码，等待手机确认…");
-        scanned = true;
-        continue;
-      }
-      if (s === "scaned_but_redirect" && status.redirect_host) {
-        client = new WeixinClient({ baseUrl: `https://${status.redirect_host}` });
-        log(`重定向到 ${status.redirect_host} 继续轮询`);
-        continue;
-      }
-      if (s === "binded_redirect") {
-        log("这个 Bot 已经绑定过，不再签发新凭证。");
-        return;
-      }
-      if (s === "expired" || s === "verify_code_blocked") {
-        refreshes += 1;
-        if (refreshes > 3) throw new Error("二维码多次过期/锁定，请稍后再试");
-        log(`二维码${s === "expired" ? "过期" : "被锁定"}，刷新第 ${refreshes} 次…`);
-        break; // outer loop fetches a fresh QR
-      }
-      if (s === "confirmed") {
-        const account = {
-          botToken: status.bot_token,
-          ilinkBotId: status.ilink_bot_id,
-          ilinkUserId: status.ilink_user_id,
-          baseUrl: status.baseurl || DEFAULT_BASE_URL,
-          loginAt: new Date().toISOString(),
-        };
-        saveJson(ACCOUNT_FILE, account);
-        log(`登录成功 botId=${account.ilinkBotId} userId=${account.ilinkUserId} baseUrl=${account.baseUrl}`);
-        log("凭证已保存到 .state/account.json (0600)，不要外发。");
-        return;
-      }
-      log(`未知状态: ${s}，继续轮询`);
-      await sleep(1000);
-    }
+  requireArgs(words.length === 1 && words[0]);
+  const source = fs.realpathSync(words[0]);
+  const relative = path.relative(fs.realpathSync(file(".")), source);
+  if (!relative.startsWith(".." + path.sep) && !path.isAbsolute(relative)) {
+    throw new BridgeError("禁止发送桥接状态文件");
   }
+  const stat = fs.statSync(source);
+  if (!stat.isFile() || stat.size === 0 || stat.size > 50 * 1024 * 1024) {
+    throw new BridgeError("请选择非空的普通文件，桥接本地限制为 50 MiB");
+  }
+  return { data: fs.readFileSync(source), fileName: path.basename(source) };
 }
 
-async function run() {
-  const account = loadAccount();
-  const client = clientFromAccount(account);
-  const sync = loadJson(SYNC_FILE, { getUpdatesBuf: "", seenIds: [], contexts: {} });
-  const seen = new Set(sync.seenIds ?? []);
-  let failures = 0;
-
-  try {
-    await client.notifyStart();
-    log("notifyStart ok");
-  } catch (err) {
-    log(`notifyStart 失败（忽略）: ${err.message}`);
+async function outgoing(command, [id, ...words]) {
+  requireArgs(id);
+  const [operation, kind = "text"] = command.split("-");
+  const a = account();
+  const client = new WeixinClient({ baseUrl: a.baseUrl, token: a.botToken });
+  let claim;
+  if (operation === "reply" && words[0] === "--claim") {
+    words.shift();
+    claim = words.shift();
+    requireArgs(claim);
   }
-  log(`开始监听 userId=${account.ilinkUserId}，只回复本人，Ctrl+C 停止`);
+  if (operation === "send" && id !== "@me" && id !== a.ilinkUserId) {
+    throw new BridgeError("仅支持向登录本人发送");
+  }
+  const content = payload(kind, words);
+  const deliver = ({ contextToken }) => {
+    const params = { to: a.ilinkUserId, contextToken, ...content };
+    if (kind === "file") return client.sendFile(params);
+    if (kind === "image") return client.sendImage(params);
+    return client.sendText(params);
+  };
+  if (operation === "send") {
+    const contextToken = await update(a, data => data.context);
+    await deliver({ contextToken });
+  } else {
+    await reply(a, id, claim, deliver);
+  }
+  console.log("已发送");
+}
 
-  process.on("SIGINT", async () => {
-    try {
-      await client.notifyStop();
-    } catch {}
-    process.exit(0);
+async function hook(watchdog) {
+  if (watchdog && !(await start("queue", true))) return;
+  const a = account();
+  const job = await update(a, data => {
+    const state = runtime();
+    if (state.pid && state.mode !== "queue") throw new BridgeError("请先停止回声测试或登录");
+    if (watchdog && (!state.watch || state.stopping)) return null;
+    return claimNext(data);
   });
+  if (job) console.log(JSON.stringify(job));
+}
 
-  for (;;) {
-    let resp;
-    try {
-      resp = await client.getUpdates(sync.getUpdatesBuf ?? "");
-    } catch (err) {
-      failures += 1;
-      const delay = failures >= 3 ? 30_000 : 2_000;
-      log(`getUpdates 出错 (${failures}): ${err.message}，${delay / 1000}s 后重试`);
-      await sleep(delay);
-      continue;
+async function main([command, ...args]) {
+  if (!command || ["--help", "-h", "help"].includes(command)) return console.log(help);
+  init();
+  const [arg, key] = args;
+  const none = args.length === 0;
+  if (["send", "send-file", "send-image", "reply", "reply-file", "reply-image"].includes(command)) {
+    return outgoing(command, args);
+  }
+  switch (command) {
+    case "login":
+      requireArgs(none);
+      return exclusive("login", login);
+    case "logout":
+      requireArgs(none);
+      await stop();
+      await exclusive("logout", () => locked(() => setAccount(null)));
+      return console.log("本地凭证已移除，保留分账号存放的未完成任务和进度");
+    case "run": {
+      requireArgs(none || (args.length === 1 && arg === "--watchdog"));
+      const mode = modeFor(command);
+      return exclusive("run", a => listen(a, mode), { mode, watchdog: !none });
     }
-    if (resp.ret !== undefined && resp.ret !== 0) {
-      if (resp.ret === -14 || resp.errcode === -14) {
-        log("会话暂停（-14），等 60s 再试；若持续出现需要重新登录");
-        await sleep(60_000);
-        continue;
-      }
-      failures += 1;
-      log(`getUpdates ret=${resp.ret} errcode=${resp.errcode} errmsg=${resp.errmsg ?? ""}`);
-      await sleep(failures >= 3 ? 30_000 : 2_000);
-      continue;
+    case "start":
+    case "restart": {
+      requireArgs(none);
+      const mode = modeFor(command);
+      if (command === "restart") await stop();
+      const pid = await start(mode);
+      return console.log(`监听进程 PID ${pid}，模式 ${mode}。用 doctor 检查轮询`);
     }
-    failures = 0;
-    if (resp.get_updates_buf !== undefined) sync.getUpdatesBuf = resp.get_updates_buf;
-
-    for (const msg of resp.msgs ?? []) {
-      const id = String(msg.message_id ?? "");
-      if (id && seen.has(id)) continue;
-      if (id) seen.add(id);
-      if (msg.message_type !== MessageType.USER) continue;
-      const { text, media } = extractInbound(msg);
-      const from = msg.from_user_id ?? "";
-      if (msg.context_token) sync.contexts[from] = msg.context_token;
-      const record = {
-        at: new Date().toISOString(),
-        messageId: id,
-        from,
-        text,
-        media,
-        contextToken: msg.context_token ?? null,
-      };
-      fs.appendFileSync(INBOX_FILE, JSON.stringify(record) + "\n", { mode: 0o600 });
-      log(`收到 from=${from} text=${JSON.stringify(text)} media=${media.join(",") || "-"}`);
-
-      if (from !== account.ilinkUserId) {
-        log("非本人消息，只记录不回复");
-        continue;
-      }
-      if (process.env.REPLY_MODE !== "echo") {
-        log("队列模式：已记录，等待小布丁处理回复");
-        // Instant feedback: show "typing..." while the agent wakes up.
-        // Refresh every 5s until this message is marked replied (max 2 min).
-        const msgId = record.messageId;
-        (async () => {
-          try {
-            const cfg = await client.getConfig({ ilinkUserId: from, contextToken: record.contextToken });
-            const ticket = cfg.typing_ticket;
-            if (!ticket) return;
-            for (let i = 0; i < 24; i++) {
-              const replied = loadJson(path.join(STATE, "replied.json"), []);
-              if (replied.includes(msgId)) break;
-              await client.sendTyping({ ilinkUserId: from, typingTicket: ticket, status: 1 });
-              await sleep(5000);
-            }
-            await client.sendTyping({ ilinkUserId: from, typingTicket: ticket, status: 2 }).catch(() => {});
-          } catch (e) {
-            log(`typing 失败（忽略）: ${e.message}`);
-          }
-        })();
-        continue;
-      }
-      const reply = text
-        ? `小布丁收到啦🍮 你说的是：「${text}」\n（微信桥接 v0.1 回声测试，通了就说明收发闭环 OK）`
-        : `小布丁收到啦🍮 收到${media.join("、") || "一条消息"}，媒体处理下一步再接。`;
-      try {
-        const sent = await client.sendText({ to: from, text: reply, contextToken: msg.context_token });
-        log(`已回复 messageId=${sent.messageId ?? sent.clientId}`);
-      } catch (err) {
-        log(`回复失败: ${err.message}`);
-      }
+    case "stop":
+      requireArgs(none);
+      await stop();
+      return console.log("监听已停止");
+    case "status":
+    case "doctor":
+      requireArgs(none || (args.length === 1 && arg === "--json"));
+      return report(command === "doctor", !none);
+    case "pending": {
+      requireArgs(none || (args.length === 1 && arg === "--json"));
+      const jobs = await update(account(), data => {
+        recover(data);
+        return data.jobs.map(publicJob);
+      });
+      return console.log(JSON.stringify(jobs, null, none ? 2 : 0));
     }
-    sync.seenIds = [...seen].slice(-1000);
-    saveJson(SYNC_FILE, sync);
+    case "hook":
+      requireArgs(none || (args.length === 1 && arg === "--ensure-running"));
+      return hook(!none);
+    case "renew":
+    case "release":
+    case "ack":
+      requireArgs(args.length === 2);
+      return update(account(), data => owned(data, arg, key, command));
+    case "resolve":
+      requireArgs(args.length === 2);
+      return update(account(), data => resolve(data, arg, key));
+    default:
+      throw new BridgeError("未知命令，运行 --help 查看用法");
   }
 }
 
-async function send(userId, text) {
-  const account = loadAccount();
-  const client = clientFromAccount(account);
-  const sync = loadJson(SYNC_FILE, { contexts: {} });
-  const sent = await client.sendText({
-    to: userId,
-    text,
-    contextToken: sync.contexts?.[userId],
-  });
-  log(`已发送 messageId=${sent.messageId ?? sent.clientId}`);
-}
-
-async function sendMedia(userId, filePath, kind) {
-  if (!userId || !filePath) throw new Error(`用法: node src/cli.mjs send-${kind} <userId> <filePath>`);
-  const account = loadAccount();
-  const client = clientFromAccount(account);
-  const sync = loadJson(SYNC_FILE, { contexts: {} });
-  const data = fs.readFileSync(filePath);
-  const contextToken = sync.contexts?.[userId];
-  const sent =
-    kind === "image"
-      ? await client.sendImage({ to: userId, data, contextToken })
-      : await client.sendFile({ to: userId, data, fileName: path.basename(filePath), contextToken });
-  log(`已发送${kind === "image" ? "图片" : "文件"} ${path.basename(filePath)} (${data.length} bytes) messageId=${sent.messageId ?? sent.clientId}`);
-}
-
-function status() {
-  const account = loadJson(ACCOUNT_FILE);
-  if (!account) return log("未登录");
-  log(
-    `已登录 botId=${account.ilinkBotId} userId=${account.ilinkUserId} baseUrl=${account.baseUrl} loginAt=${account.loginAt}`,
-  );
-}
-
-const [cmd, ...args] = process.argv.slice(2);
 try {
-  if (cmd === "login") await login();
-  else if (cmd === "run") await run();
-  else if (cmd === "status") status();
-  else if (cmd === "send") await send(args[0], args.slice(1).join(" "));
-  else if (cmd === "send-image") await sendMedia(args[0], args[1], "image");
-  else if (cmd === "send-file") await sendMedia(args[0], args[1], "file");
-  else {
-    console.log("用法: node src/cli.mjs login|run|status|send <userId> <text...>|send-image <userId> <path>|send-file <userId> <path>");
-    process.exit(1);
-  }
-} catch (err) {
-  console.error(`错误: ${err.message}`);
-  process.exit(1);
+  await main(process.argv.slice(2));
+} catch (e) {
+  console.error("错误：" + diagnostic(e));
+  process.exitCode = 1;
 }

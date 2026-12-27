@@ -11,11 +11,14 @@
     "login": "node src/cli.mjs login",
     "run": "node src/cli.mjs run",
     "status": "node src/cli.mjs status",
-    "test": "node --test test/client.test.mjs",
-    "send": "node src/cli.mjs send"
+    "test": "node --test",
+    "send": "node src/cli.mjs send",
+    "start": "node src/cli.mjs start",
+    "stop": "node src/cli.mjs stop",
+    "doctor": "node src/cli.mjs doctor"
   },
   "type": "module",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "license": "MIT",
   "keywords": [
     "weixin",
@@ -25,5 +28,17 @@
     "muse",
     "bridge",
     "chatbot"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/loong0306/muse-weixin-bridge.git"
+  },
+  "files": [
+    "src/*.mjs",
+    "examples/muse-hook.sh",
+    "examples/muse-hook.md",
+    "SKILL.md",
+    "CHANGELOG.md",
+    "SECURITY.md"
   ]
 }

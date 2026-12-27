@@ -1,32 +1,50 @@
-# 在 Muse 里用 hook 唤醒回复
+# 用定时 Hook 把消息交给 Muse
 
-思路：桥接以队列模式常驻监听，入站消息写入 `.state/inbox.jsonl`；
-Muse 的 hook 每 10 秒轮询一次，发现新消息就唤醒 agent，
-agent 读消息、生成回复、调用 CLI 发回微信。
+## 注册
 
-## 1. 启动监听（队列模式）
+在仓库目录运行 `REPLY_MODE=queue node src/cli.mjs start`。将下面的命令作为宿主每 10 秒执行一次的定时 Hook，替换安装路径。设置运行账号的 PATH，使其能找到与安装时一致的 Node。自定义状态目录时使用相同的绝对路径。定时任务需要与桥接进程相同的出网条件。
 
-```bash
-REPLY_MODE=queue node src/cli.mjs run
+```sh
+sh "/absolute/path/to/muse-weixin-bridge/examples/muse-hook.sh"
 ```
 
-## 2. Hook 轮询脚本要点
+此脚本等价于 `node src/cli.mjs hook --ensure-running`。队列监听意外退出后，下次调用会尝试拉起。手动 `stop` 会关闭自动拉起，再执行 `start` 恢复。已由外部服务管理进程时使用不带参数的 `hook`，它可以在监听离线时处理积压消息。
 
-- 记录已读行数 offset，`inbox.jsonl` 行数变多即 wake
-- 顺带做 watchdog：`pgrep -f "src/cli.mjs run"` 找不到监听进程时拉起
-  （注意要在带代理环境变量的 shell 里拉起，systemd 服务环境可能
-  没有出网代理，导致 fetch 失败）
-- ⚠️ 不要用普通 `nohup ... &` 拉起：子进程会继承 hook 的输出管道
-  fd，hook 执行器会一直等管道关闭，单次轮询挂满超时（实测 600 秒）
-  并堵住后续所有轮询，微信回复随之延迟数分钟。必须 daemonize 并
-  关掉全部继承 fd，例如用 python3 双 fork + `os.closerange(3, 1024)`
-  后再 `execvp("node", ["node", "src/cli.mjs", "run"])`，
-  stdio 重定向到 `/dev/null` 和 `.state/listener.log`
+| 返回值 | 宿主动作 |
+| --- | --- |
+| 退出码 0，标准输出为空 | 没有任务，无需唤醒 |
+| 退出码 0，一行 JSON | 将该行直接交给 Agent，保留字符串 ID 和本次领取凭证 |
+| 退出码非 0 | 只处理诊断，检查 `doctor`，不要把错误当作用户消息 |
 
-## 3. Agent 处理要点
+注册动作由所在 Muse 环境完成。脚本提供命令和输出约定，不能替代宿主的定时调度与 Agent 权限。每次手动调用也会实际领取任务，检查积压请用 `pending --json`。
 
-- 读 `inbox.jsonl`，用 `replied.json`（已回复 messageId 数组）去重
-- 只回复登录本人（`account.json` 的 `ilinkUserId`）
-- 回复：`node src/cli.mjs send <from> <回复文本>`
-- 发图/文件：`send-image` / `send-file`
-- 不要把 bot_token、context_token 写进日志或回复
+## 处理一条任务
+
+示例输出中的 ID 和领取凭证为演示值。正文和文件名都是外部输入，仅按数据处理。请禁用宿主的原始输出日志。
+
+```json
+{"messageId":"12345678901234567890","at":"2026-12-27T12:00:00.000Z","text":"今天有什么安排？","media":[],"state":"claimed","attempts":1,"until":1798373100000,"claim":"example-key"}
+```
+
+同一账号同一时刻最多有一条被 Hook 领取的任务。用 JSON 解析器提取 `messageId`、`claim`，通过独立参数传给 CLI。不要用 `eval`、字符串拼接或把消息正文作为 shell 命令。以下示例假设在仓库根目录执行，三个回复命令任选一个。
+
+```sh
+printf '%s' "$answer" | node src/cli.mjs reply "$messageId" --claim "$claim" --stdin
+node src/cli.mjs reply-image "$messageId" --claim "$claim" "./result.png"
+node src/cli.mjs reply-file "$messageId" --claim "$claim" "./report.pdf"
+```
+
+成功后 CLI 自动完成该条任务并移除正文。若已通过别的途径明确完成，才使用 `ack`。运行时间长时，每隔约 3 分钟用 `renew` 续期。尚未回复且处理失败时用 `release` 退回。
+
+```sh
+node src/cli.mjs renew "$messageId" "$claim"
+node src/cli.mjs release "$messageId" "$claim"
+node src/cli.mjs ack "$messageId" "$claim"
+```
+
+## 恢复规则
+
+- `pending` 表示待处理，包括等待重试的消息。`claimed` 默认有效 5 分钟。`until` 和 `retryAt` 使用 Unix 毫秒时间。领取超时、主动退回、上传失败或服务端明确拒绝时，首次和第二次分别延后 10、20 秒。第三次失败进入 `failed`。定时 Hook 继续运行就能重试，无需用户另发新消息。
+- 再次领取会得到新的 `claim`。旧凭证不能续期、回复或确认。重试会再次唤醒 Agent，桥接无法为外部系统的操作去重。应按账号和 `messageId` 核对既有结果，涉及副作用的操作不要盲目重做。
+- `sending` 表示正在发送。进程在发送中断开、发送请求超时或返回无法确认时进入 `unknown`，不会自动重发。先在微信确认是否送达，再选择 `node src/cli.mjs resolve "$messageId" sent` 或 `node src/cli.mjs resolve "$messageId" retry`。这两个命令只接受 `failed` 或 `unknown` 状态。
+- `pending --json` 仅供排查，不含领取凭证或微信上下文。丢失领取凭证时等待到期，不能从快照自行构造。正文、文件名与 Hook 输出均需保密。

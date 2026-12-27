@@ -15,7 +15,7 @@ import {
 
 test("channel_version follows protocol prefix rule", () => {
   assert.match(CHANNEL_VERSION, /^3\.0\.1\//);
-  assert.equal(buildBaseInfo().bot_agent, "MuseWeixinBridge/0.1.0");
+  assert.equal(buildBaseInfo().bot_agent, "MuseWeixinBridge/0.2.0");
 });
 
 test("headers carry ilink auth fields", () => {
@@ -67,7 +67,7 @@ test("client posts to ilink endpoints with mocked fetch", async () => {
   assert.match(calls[0].url, /ilink\/bot\/getupdates$/);
   const body = JSON.parse(calls[0].opts.body);
   assert.equal(body.get_updates_buf, "buf1");
-  assert.equal(body.base_info.bot_agent, "MuseWeixinBridge/0.1.0");
+  assert.equal(body.base_info.bot_agent, "MuseWeixinBridge/0.2.0");
 });
 
 test("aesEcbPaddedSize and encrypt roundtrip size", () => {
@@ -142,4 +142,36 @@ test("sendFile sends file_item with string len", async () => {
   assert.equal(item.type, 4);
   assert.equal(item.file_item.file_name, "a.txt");
   assert.equal(item.file_item.len, "5");
+});
+
+test("QR fetch never authenticates using an existing client's bot token", async () => {
+  const client = new WeixinClient({ token: "private", fetchImpl: async (_url, opts) => {
+    assert.equal(opts.headers.Authorization, undefined);
+    return Response.json({ qrcode: "stub" });
+  } });
+  await client.fetchQRCode();
+});
+
+test("login HTTP errors omit the entire query and response body", async () => {
+  const client = new WeixinClient({ fetchImpl: async () => new Response("private", { status: 403 }) });
+  await assert.rejects(client.pollQRStatus("secret", "12345"), err => {
+    assert.match(err.message, /403/);
+    assert.doesNotMatch(err.message, /secret|private|12345|verify_code/);
+    return true;
+  });
+});
+
+test("unconfirmed sends, invalid codes and notification errors are not reported as success", async () => {
+  for (const body of ["", "{}", '{"ret":"0"}', '{"ret":0,"errcode":1,"errmsg":"private"}']) {
+    const client = new WeixinClient({ fetchImpl: async () => new Response(body) });
+    await assert.rejects(client.sendText({ to: "me", text: "hello" }), err => !err.message.includes("private"));
+  }
+  const client = new WeixinClient({ fetchImpl: async () => Response.json({ errcode: 1 }) });
+  await assert.rejects(client.notifyStart());
+  await assert.rejects(client.getConfig({ ilinkUserId: "me" }));
+  await assert.rejects(client.sendTyping({ ilinkUserId: "me", typingTicket: "t" }));
+});
+
+test("insecure API addresses are rejected", () => {
+  assert.throws(() => new WeixinClient({ baseUrl: "http://example.invalid" }));
 });

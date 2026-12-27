@@ -3,3 +3,8 @@ node_modules/
 *.log
 *.bak-*
 .DS_Store
+.env
+.env.*
+*.tgz
+coverage/
+*.zip
