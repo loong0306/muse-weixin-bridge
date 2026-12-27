@@ -5,14 +5,14 @@ description: 通过微信 ClawBot 把本人私聊接入 Muse，处理待办、�
 
 # 微信桥接
 
-## 安装与升级
+## 安装
 
-仅在用户要求连接微信时操作。确认环境能持久保存本地文件、运行 Node.js ≥ 22、访问微信服务并注册定时 Hook。升级前请读[从 0.1 升级](README.md#从-01-升级)或[从 0.2 升级](README.md#从-02-升级)，停用旧 Hook 和旧监听器，备份私有状态，避免多版本同时处理消息。
+仅在用户要求连接微信时操作。确认环境能持久保存本地文件、运行 Node.js ≥ 22、访问微信服务并注册定时 Hook。
 
-使用用户提供的源码包或[项目仓库](https://github.com/loong0306/muse-weixin-bridge)中与本说明一致的版本。以下命令在 0.4.0 源码根目录执行。
+使用用户提供的源码包或从[项目仓库](https://github.com/loong0306/muse-weixin-bridge)获取本说明所在分支的源码。在项目根目录执行以下命令。
 
 ```sh
-npm pkg get version
+node --version
 npm ci --ignore-scripts
 npm test
 mkdir -p outbox
