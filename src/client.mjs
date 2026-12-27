@@ -123,6 +123,24 @@ export class WeixinClient {
     return this.post("ilink/bot/msg/notifystop", { base_info: buildBaseInfo() });
   }
 
+  async getConfig({ ilinkUserId, contextToken }) {
+    return this.post("ilink/bot/getconfig", {
+      ilink_user_id: ilinkUserId,
+      context_token: contextToken || undefined,
+      base_info: buildBaseInfo(),
+    });
+  }
+
+  /** status: 1 = typing, 2 = cancel */
+  async sendTyping({ ilinkUserId, typingTicket, status = 1 }) {
+    return this.post("ilink/bot/sendtyping", {
+      ilink_user_id: ilinkUserId,
+      typing_ticket: typingTicket,
+      status,
+      base_info: buildBaseInfo(),
+    });
+  }
+
   async sendItem({ to, item, contextToken }) {
     const clientId = `muse-weixin-${crypto.randomUUID()}`;
     const body = {

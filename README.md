@@ -97,7 +97,7 @@ node src/cli.mjs send-file <userId> <路径>  # 发文件
 ## Roadmap
 
 - [ ] 媒体接收（入站图片/文件下载解密）
-- [ ] typing 状态
+- [x] typing 状态（收到消息立即显示「正在输入」）
 - [ ] 语音消息
 
 ## 开发

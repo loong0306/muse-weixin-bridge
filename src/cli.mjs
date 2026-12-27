@@ -193,6 +193,25 @@ async function run() {
       }
       if (process.env.REPLY_MODE !== "echo") {
         log("队列模式：已记录，等待小布丁处理回复");
+        // Instant feedback: show "typing..." while the agent wakes up.
+        // Refresh every 5s until this message is marked replied (max 2 min).
+        const msgId = record.messageId;
+        (async () => {
+          try {
+            const cfg = await client.getConfig({ ilinkUserId: from, contextToken: record.contextToken });
+            const ticket = cfg.typing_ticket;
+            if (!ticket) return;
+            for (let i = 0; i < 24; i++) {
+              const replied = loadJson(path.join(STATE, "replied.json"), []);
+              if (replied.includes(msgId)) break;
+              await client.sendTyping({ ilinkUserId: from, typingTicket: ticket, status: 1 });
+              await sleep(5000);
+            }
+            await client.sendTyping({ ilinkUserId: from, typingTicket: ticket, status: 2 }).catch(() => {});
+          } catch (e) {
+            log(`typing 失败（忽略）: ${e.message}`);
+          }
+        })();
         continue;
       }
       const reply = text
