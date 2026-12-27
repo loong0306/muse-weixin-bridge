@@ -13,9 +13,15 @@ REPLY_MODE=queue node src/cli.mjs run
 ## 2. Hook 轮询脚本要点
 
 - 记录已读行数 offset，`inbox.jsonl` 行数变多即 wake
-- 顺带做 watchdog：`pgrep -f "src/cli.mjs run"` 找不到监听进程时
-  用 `nohup` 拉起（注意要在带代理环境变量的 shell 里拉起，
-  systemd 服务环境可能没有出网代理，导致 fetch 失败）
+- 顺带做 watchdog：`pgrep -f "src/cli.mjs run"` 找不到监听进程时拉起
+  （注意要在带代理环境变量的 shell 里拉起，systemd 服务环境可能
+  没有出网代理，导致 fetch 失败）
+- ⚠️ 不要用普通 `nohup ... &` 拉起：子进程会继承 hook 的输出管道
+  fd，hook 执行器会一直等管道关闭，单次轮询挂满超时（实测 600 秒）
+  并堵住后续所有轮询，微信回复随之延迟数分钟。必须 daemonize 并
+  关掉全部继承 fd，例如用 python3 双 fork + `os.closerange(3, 1024)`
+  后再 `execvp("node", ["node", "src/cli.mjs", "run"])`，
+  stdio 重定向到 `/dev/null` 和 `.state/listener.log`
 
 ## 3. Agent 处理要点
 

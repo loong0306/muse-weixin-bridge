@@ -60,7 +60,10 @@ REPLY_MODE=queue node src/cli.mjs run
 7. 不要把 bot_token、context_token 写进回复或摘要。
 
 hook 脚本还可以顺带做 watchdog：`pgrep -f "src/cli.mjs run"`
-找不到监听进程时用 nohup 拉起，解决 VM 重启后监听进程消失的问题。
+找不到监听进程时拉起，解决 VM 重启后监听进程消失的问题。
+⚠️ 拉起时不要用普通 `nohup ... &`：子进程继承 hook 的输出管道 fd，
+会让单次轮询挂满超时并堵住后续轮询。必须 daemonize 并关掉全部
+继承 fd（python3 双 fork + `os.closerange(3, 1024)`）。
 细节见仓库 `examples/muse-hook.md`。
 
 ## 验证
