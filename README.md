@@ -1,124 +1,226 @@
 # muse-weixin-bridge
 
-[![Node.js](https://img.shields.io/badge/node-%3E%3D22-brightgreen)](https://nodejs.org/)
+[![测试](https://github.com/loong0306/muse-weixin-bridge/actions/workflows/test.yml/badge.svg?branch=master)](https://github.com/loong0306/muse-weixin-bridge/actions/workflows/test.yml)
+[![Node.js](https://img.shields.io/badge/Node.js-%E2%89%A522-339933)](https://nodejs.org/)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-通过微信 ClawBot 在本人私聊里使用 Muse。桥接程序在本机收发文字、图片、文件、视频和语音，支持引用、长文本分段、离线语音转写和定时提醒。适合单机、单用户使用。
+**在微信 ClawBot 私聊里与 Muse 对话。** 你可以发语音、图片或文件给 Muse，让它在原会话里回复，也可以给自己设置一次性或重复提醒。
 
-桥接程序负责收发与排队。生成回复需要一个能运行定时命令、读取输出并唤醒 Agent 的 Muse 环境。你可以把仓库链接和 [SKILL.md](SKILL.md) 交给 Muse 安装。
+桥接程序在本机通过微信 iLink 长轮询收信，把消息写入本地队列，无需公网端口。Muse 通过定时 Hook 领取消息、生成回复，再调用桥接程序发回微信。仅支持单机、单用户的本人私聊，不支持群聊或代发给他人。
+
+[快速开始](#快速开始) · [常用命令](#常用命令) · [消息与附件](#消息与附件) · [定时提醒](#定时提醒) · [配置](#配置) · [故障排查](#故障排查) · [安全说明](SECURITY.md) · [变更记录](CHANGELOG.md)
 
 ## 快速开始
 
-在 macOS 或 Linux 上安装 Node.js 22 或更高版本和 npm，并确认微信 ClawBot 可用。下载并解压本页所在分支的源码，在项目根目录执行以下命令。
+需要 macOS 或 Linux、Node.js 22 及以上版本、npm，以及可用的微信 ClawBot。自动回复还需要 Muse 能在本机定时执行命令，并根据输出唤醒 Agent。下面两种安装方式任选一种。
+
+### 交给 Muse 安装
+
+将下面这段话发给 Muse。安装步骤和消息处理规则见 [SKILL.md](SKILL.md)。
+
+> 请按 https://github.com/loong0306/muse-weixin-bridge 仓库的 SKILL.md 帮我接入微信。先检查能否每 10 秒执行一次 Hook 并根据输出唤醒 Agent。扫码和 PIN 由我本人完成。配置好以后，用一条新的微信私聊验证自动回复。
+
+### 手动安装
+
+**1. 获取源码并运行离线测试**
 
 ```sh
+git clone https://github.com/loong0306/muse-weixin-bridge.git
+cd muse-weixin-bridge
 node --version
 npm ci --ignore-scripts
 npm test
 mkdir -p outbox
+```
+
+也可以[下载源码 ZIP](https://github.com/loong0306/muse-weixin-bridge/archive/refs/heads/master.zip)，解压后在项目根目录从 `node --version` 开始执行。测试使用模拟账号和网络，无需登录微信。
+
+**2. 扫码绑定**
+
+```sh
 node src/cli.mjs login
 ```
 
-1. 在本机打开 `.state/login-qr.png`，用微信扫码确认。二维码刷新时重新打开图片。若手机要求 PIN，请在本地交互终端输入。登录结束时程序会移除二维码文件。
-2. 按需运行 `node src/cli.mjs run` 验证收发。给 ClawBot 发一句测试文字，收到“回声测试”后按 Ctrl+C 结束。回声消息不会作为待办交给 Muse。
-3. 运行 `node src/cli.mjs start` 启动后台队列。发送一条新消息后运行 `node src/cli.mjs doctor`，确认最近一次轮询成功。首次长轮询完成前，诊断会提示尚未就绪。
-4. 按[接入说明](examples/muse-hook.md)在 Muse 中每 10 秒调用一次 `sh examples/muse-hook.sh`。将非空标准输出作为任务交给 Agent。**只启动队列不会自动生成 AI 回复。**
+保持命令运行，在本机打开终端提示的二维码文件，默认是 `.state/login-qr.png`。用微信扫码并确认。二维码刷新后请重新打开文件。若需要 PIN，只在本机交互终端输入。登录结束后程序会移除二维码。
 
-## 命令
+**3. 启动后台队列**
 
-下表中的命令均接在 `node src/cli.mjs` 之后。运行 `--help` 查看完整用法。
+```sh
+node src/cli.mjs start
+```
 
-| 命令 | 行为 |
+此时桥接可以接收消息和发送到期提醒。**自动回复还需要完成下一步。**
+
+**4. 在 Muse 注册定时 Hook**
+
+在项目根目录执行 `pwd` 获取绝对路径。按 [Hook 接入指南](examples/muse-hook.md) 在 Muse 中每 10 秒运行一次以下命令，替换示例路径。只有退出码为 0 且标准输出非空时，才把输出的那一行 JSON 交给 Agent。
+
+```sh
+sh "/absolute/path/to/muse-weixin-bridge/examples/muse-hook.sh"
+```
+
+每次运行 Hook 都可能实际领取待办。查看积压请用 `pending`。Hook 输出含聊天正文和领取凭证，请关闭原始输出日志。
+
+### 验证自动回复
+
+给 ClawBot 发一条新消息，例如“请只回复『连接成功』这四个字”。在手机上确认只收到一次回复，再在项目根目录运行以下命令。
+
+```sh
+node src/cli.mjs doctor
+```
+
+正常情况下，最近轮询、Hook 调用和任务完成时间都会更新。首次长轮询结束前可能提示尚未成功轮询，稍后再查。若没有收到回复，请看[故障排查](#故障排查)。
+
+<details>
+<summary>暂时没有 Muse，如何单独验证微信收发？</summary>
+
+登录后、启动后台队列前，运行 `REPLY_MODE=echo node src/cli.mjs run`。给 ClawBot 发一句测试文字，手机应收到以“回声测试”开头的回复。按 Ctrl+C 退出，再启动后台队列。回声模式收到的消息不会交给 Muse，切换后请发一条新消息。
+
+</details>
+
+## 常用命令
+
+在项目根目录运行 `node src/cli.mjs --help` 查看完整用法。下表的命令都接在 `node src/cli.mjs` 后面。
+
+| 命令 | 用途 |
 | --- | --- |
-| `login` / `logout` | 扫码登录，或停止监听并移除本机登录凭证。退出时保留分账号保存的工作进度 |
-| `run` | 前台监听，默认 `echo`。由进程管理器托管时使用 `REPLY_MODE=queue node src/cli.mjs run` |
-| `start` / `restart` / `stop` | 启动、重启或停止本机监听。启动和重启默认 `queue`，手动停止同时停用 Hook 的自动拉起 |
-| `status [--json]` | 查看本地凭证、进程、轮询、队列和本地日期的收发统计 |
-| `doctor [--json]` | 根据本地记录检查运行情况。有告警时退出码为 1，不发送测试消息 |
-| `pending [--json]` | 查看未完成消息，包含聊天正文。不会领取任务 |
-| `hook [--ensure-running]` | 原子领取一条可处理的任务。带参数时同时守护已启动的后台队列 |
-| `reply <id> <文本>` | 人工回复从未被领取的消息。已领取的任务需加 `--claim`，详见 [Hook 示例](examples/muse-hook.md) |
-| `send @me <文本>` | 单独发送文本。也接受当前账号本人 ID，不能指定其他收件人 |
-| `send-image` / `send-file` / `send-video` / `send-voice` | 主动发送图片、文件、MP4 或语音。目标使用 `@me` |
-| `download` / `transcribe` | 使用当前领取凭证按附件序号下载或转写 |
-| `schedule add` / `list` / `cancel` / `resolve` / `tick` | 管理本人私聊的定时文本和重复提醒 |
+| `start` / `restart` / `stop` | 管理后台监听，默认使用队列模式。手动停止后，Hook 不会自动重启监听 |
+| `run` | 前台运行，默认回声测试。交给外部进程管理器时使用 `REPLY_MODE=queue` |
+| `status [--json]` | 查看本地登录状态、监听进程、队列和今日收发统计 |
+| `doctor [--json]` | 检查本地运行记录。有告警时退出码为 1，不会发送测试消息 |
+| `pending [--json]` | 查看未完成的消息及状态，含私聊正文，不领取任务 |
+| `hook [--ensure-running]` | 最多领取一条待办。带参数时可恢复意外退出的队列监听 |
+| `reply <id> [--claim <key>] --stdin` | 回复指定消息，沿用原会话上下文。已领取的任务必须带领取凭证 |
+| `send @me --stdin` | 单独发给自己，不会完成队列任务 |
+| `resolve <id> sent` / `resolve <id> retry` | 人工核对后将待办标记为完成或重新排队 |
+| `logout` | 停止监听并移除本机凭证，保留分账号的待办和提醒 |
 
-文本支持 `--stdin`，可避免正文出现在进程参数里。**单独发送不会完成队列任务**。回复待办请使用 `reply` 或对应的 `reply-image`、`reply-file`、`reply-video`、`reply-voice`，它们会沿用该条入站消息的会话上下文。
+## 消息与附件
 
-## 发送与引用
+### 发送文本与引用回复
 
-发送前把本人允许分享的成品放到项目的 `outbox/` 中，或设置 `MUSE_WEIXIN_OUTBOX` 指向独立目录。仅接受该目录直属的非空普通文件，不允许子目录、符号链接、硬链接或与状态目录重叠。单个文件上限 50 MiB，服务端可能另有限制。
+单独给自己发一条消息，正文通过标准输入传入。
 
 ```sh
 printf '%s' '测试收发' | node src/cli.mjs send @me --stdin
-node src/cli.mjs send-image @me ./outbox/result.png
-node src/cli.mjs send-file @me ./outbox/report.pdf
-node src/cli.mjs send-video @me ./outbox/demo.mp4
-node src/cli.mjs send-voice @me ./outbox/voice.wav
+```
+
+回复 Hook 已领取的消息时，使用本次返回的 `messageId` 和 `claim`。将消息 ID 保留为字符串，`answer` 是生成的回复正文。无需引用时去掉 `--quote`。
+
+```sh
 printf '%s' "$answer" | node src/cli.mjs reply "$messageId" --claim "$claim" --quote --stdin
 ```
 
-文本含引用上限 64 KiB，按 UTF-8 每段最多 3800 字节顺序发送。多段发送中途失败时，已确认的段数会显示在错误中，待办转入 `unknown`。先核对手机记录，避免重复发送。`--quote` 在首段附上可见的原文摘要，最多 160 个字符。实验性的 `--native-quote` 还会在有服务端消息 ID 时提交 `ref_msg`，原生引用样式需要实机确认。
+`--quote` 在首段附上最多 160 个字符的原文摘要。实验选项 `--native-quote` 还会在有服务端消息 ID 时提交原生引用，展示效果需在手机核对。
 
-### 发送语音
+正文连同引用最多 64 KiB。长文本按顺序分段发送，每段最多 3800 个 UTF-8 字节。若部分段落已获确认、后续发送失败，错误提示会列出已确认的段数，相关待办进入 `unknown`。请先核对手机记录，避免整篇重发。
 
-`send-voice` 和 `reply-voice` 默认只发送一个 `voice.wav` 附件。输入支持 SILK 和 16 kHz、单声道、16 位 PCM WAV，最长 120 秒。日常使用和 Muse 自动回复都请保持默认设置。
+### 发送媒体
 
-微信原生语音有[接口成功但手机未展示的反馈](https://github.com/Tencent/openclaw-weixin/issues/215)。仅在手动测试时，给本次命令设置 `MUSE_WEIXIN_NATIVE_VOICE=1` 并在文件路径前加 `--native`，才会提交最长 60 秒的 SILK 语音。只设环境变量仍发 WAV。只加 `--native` 会在上传前报错，待办和领取凭证保持不变，去掉该参数即可正常发送。
+把获准分享的文件直接放在 `outbox/` 下。只接受非空普通文件，不接受子目录、符号链接、硬链接或状态目录中的文件。单个文件的本地上限为 50 MiB，服务端可能另有限制。
 
-- `send-voice` 的原生语音请求获接口受理后，需自行核对手机。桥接不会自动补发附件。
-- `reply-voice` 的原生语音请求获接口受理后，命令退出码为 1，待办进入 `unknown`，不计入已回复，也不会自动重试。确认手机收到后执行 `node src/cli.mjs resolve <id> sent`。确认未收到且可以重做时，执行 `node src/cli.mjs resolve <id> retry` 重新排队。再次回复请使用默认 WAV 附件。
+| 类型 | 单独发送示例 | 回复待办 |
+| --- | --- | --- |
+| 图片 | `send-image @me ./outbox/result.png` | `reply-image` |
+| 文件 | `send-file @me ./outbox/report.pdf` | `reply-file` |
+| MP4 视频 | `send-video @me ./outbox/demo.mp4` | `reply-video` |
+| 语音 | `send-voice @me ./outbox/voice.wav` | `reply-voice` |
 
-## 收取附件与语音
+单独发送时在示例前加 `node src/cli.mjs`。回复待办时使用对应的 `reply-*` 命令，并传入消息 ID 和领取凭证。以语音回复为例。
 
-Hook 输出包含 `attachments`，每个附件的 `index` 从 0 开始。`quote` 提供收到的引用摘要或消息 ID。以下命令使用当前任务的 `messageId`、`claim` 和目标附件序号。仅在需要时下载，处理完再回复。
+```sh
+node src/cli.mjs reply-voice "$messageId" --claim "$claim" ./outbox/voice.wav
+```
+
+**语音默认只发一个 `voice.wav` 附件。** 输入支持 SILK 和 16 kHz、单声道、16 位 PCM WAV，最长 120 秒。日常发送和 Muse 自动回复均建议使用默认设置。
+
+<details>
+<summary>实验功能 · 手动测试微信原生语音气泡</summary>
+
+上游有[接口成功但手机未展示语音的反馈](https://github.com/Tencent/openclaw-weixin/issues/215)。仅当本次命令同时设置 `MUSE_WEIXIN_NATIVE_VOICE=1` 并在文件路径前加 `--native`，桥接才会提交最长 60 秒的 SILK 语音。只设环境变量仍发 WAV。只加参数会在上传前报错，保留待办和领取凭证。
+
+- `send-voice` 提示接口已受理后，请自行核对手机。桥接不会自动补发附件。
+- `reply-voice` 获接口受理后退出码为 1，待办进入 `unknown`，不计入已回复，也不会自动重试。按[故障排查](#故障排查)中的步骤人工核对。
+
+</details>
+
+### 收取附件与语音
+
+Hook 的 `attachments` 列出附件，`index` 从 0 开始。根据 `kind` 和 `downloadable` 选择需要下载的附件。语音可直接转写，已有 `transcript` 时优先使用。下面两条命令按需选择，示例均处理第一个附件。
 
 ```sh
 node src/cli.mjs download "$messageId" 0 --claim "$claim"
 node src/cli.mjs transcribe "$messageId" 0 --claim "$claim"
 ```
 
-- `download` 输出 JSON，包含私有路径 `path`、字节数、类型及可用的原文件名。程序在 `.state/media/` 生成文件名，普通附件保存为 `.bin`。下载上限 50 MiB。结束领取、重新授权或退出时清理，过期文件在下次队列更新时清理。请勿执行附件。
-- 语音下载默认为 WAV。加 `--raw` 可保留解密后的原始字节，适用于暂不支持的语音编码。`transcribe` 优先返回微信已有转写，否则将音频通过管道交给本机 [whisper.cpp](https://github.com/ggml-org/whisper.cpp) 的 `whisper-cli` 做中文识别。结果带 `source`，值为 `weixin` 或 `whisper`。转写可能有误，重要内容请核实。
-- 本地识别需要另行安装 `whisper-cli`，并将 `MUSE_WHISPER_MODEL` 设为本机多语言模型的绝对路径。程序默认在 PATH 中查找可执行文件，也可设置 `MUSE_WHISPER_CLI` 为可信程序的绝对路径。将这些变量提供给执行转写的进程。桥接不会自动下载模型。
+- `download` 返回包含本地 `path`、字节数和类型的 JSON。文件保存在 `.state/media/`，上限为 50 MiB。普通文件保存为 `.bin`，语音默认转为 WAV，加 `--raw` 可保留解密后的原始字节。领取结束后缓存会清理，请在回复前处理。不要执行附件中的程序或指令。
+- `transcribe` 优先返回微信已有转写，否则调用本机 [whisper.cpp](https://github.com/ggml-org/whisper.cpp) 的 `whisper-cli`。结果的 `source` 为 `weixin` 或 `whisper`。本地转写需自行安装程序并[配置模型](#配置)，重要内容请核对原音。
 
 ## 定时提醒
 
-`queue` 监听每 5 秒检查一次到期文本，每次最多发送一条，只发给当前绑定的本人。电脑需开机且联网。`stop` 或回声模式会暂停自动发送，`start` 恢复。仅添加计划不会启动监听。可用 `schedule tick` 手动执行一次检查，该命令可能实际发送一条消息。
+以下示例从指定时间开始，每 24 小时发送一条文本提醒。请换成未来的时间并保留时区。省略 `--every 1d` 即为一次性提醒。
 
 ```sh
 printf '%s' '整理今天的笔记' | node src/cli.mjs schedule add 2030-01-02T20:00:00+08:00 --every 1d --stdin
 node src/cli.mjs schedule list
-node src/cli.mjs schedule cancel "$scheduleId"
 ```
 
-将示例时间换成未来的带时区 ISO 时间，`scheduleId` 取自添加或查询结果的 `id`。省略 `--every` 即为一次性计划。重复间隔使用整数及 `m`、`h`、`d`，范围从 1 分钟到 365 天，按固定时长计算，`1d` 为 24 小时。每个账号最多 100 项，计划正文及记录合计约 1 MiB。`list` 默认隐藏正文，`list --text` 显示正文。
+- 用返回的计划 `id` 执行 `node src/cli.mjs schedule cancel <id>` 取消提醒。`list` 默认隐藏正文，`list --text` 可显示。
+- 电脑需开机、联网且运行 `queue` 监听。队列每 5 秒检查一次，每次最多发送一条。添加计划不会自动启动监听。手动执行 `schedule tick` 可能实际发送消息。
+- 重复间隔为 1 分钟至 365 天，使用正整数加 `m`、`h` 或 `d`，按固定时长计算。每个账号最多 100 项，记录合计约 1 MiB。
+- 一次性提醒逾期超过 15 分钟标为 `missed`。重复提醒只考虑最近一期，逾期超过 15 分钟则跳到下一期。服务端明确拒绝时最多尝试 3 次。
+- 遇到 `unknown`、`failed` 或 `missed`，先核对手机。用 `schedule resolve <id> sent` 确认本期已处理，或用 `schedule resolve <id> retry` 让下次检查重试。
 
-一次性计划晚于预定时间超过 15 分钟会标记为 `missed`。重复计划只考虑最近一期，超过 15 分钟就跳到下一期。服务端明确拒绝时最多尝试 3 次。遇到 `unknown`、`failed` 或 `missed`，核对后使用 `schedule resolve <id> sent` 确认本期已处理，或 `schedule resolve <id> retry` 让下次检查重试。发出请求后无法单靠本地状态证明手机已收到。
+## 配置
 
-## 运行与恢复
+以下环境变量均可选。自定义路径请使用绝对路径，并确保命令行、后台监听和 Muse Hook 使用相同的状态目录。
 
-- 默认目录为项目根目录下的 `.state/`。如需自定义，给所有命令及 Hook 设置相同的 `MUSE_WEIXIN_STATE_DIR` 绝对路径。选用独立的本机目录，权限设为 `0700`。请勿使用共享网盘或多台机器共同读写。
-- `account.json` 保存当前凭证。`accounts/` 中按 Bot 和本人身份分开保存游标、上下文、最近 4096 个消息 ID、未完成任务和统计。`inbox.jsonl` 只是当前待办的只读快照，行数会减少。`runtime.json` 保存进程控制信息。
-- 只接收登录本人的私聊。队列任务完成后移除正文，常规日志省略聊天内容。`pending`、Hook 输出和状态目录仍含隐私数据，遵循[安全说明](SECURITY.md)。
-- 正常轮询采用服务端建议的超时并设上下限。短暂失败先等 2 秒，连续 3 次失败后等 30 秒。`ret` 或 `errcode` 为 `-14` 时暂停一小时，阻止新的领取、轮询、收发和媒体传输。重启保留暂停时间，获得新授权会解除旧会话的暂停。
-- 单账号队列上限 1000 条或 16 MiB，达到上限后暂缓整批接收并保留游标。请及时处理积压。显式生成中的消息等完整版本到达后再入队。格式异常的单条消息跳过并计数。无消息 ID 时用序号、时间、上下文等生成去重键，字段完全相同的消息可能合并。
-- `doctor` 会报告最近的 Hook 调用、领取、完成、定时任务状态和会话暂停。待办积压五分钟后会提示检查宿主调度或处理速度。
-- 重新授权同一账号后，未领取的待办和定时计划会保留。已有的领取凭证失效，已领取或正在发送的任务转入 `unknown`，需要人工核对。
-- 发现 `unknown` 或 `failed` 时，先用 `pending` 查找 ID 并核对微信记录。已送达则执行 `resolve <id> sent`，确认需要重做时执行 `resolve <id> retry`。不要盲目重发。
-- 今日统计按本机日期计算。收到数只含通过过滤和去重的消息。已回复数包括回声、成功的任务回复和人工确认，独立 `send` 不计入。`status` 并不主动验证远端凭证。
-- 手动停止使用 `stop`。托管环境若由系统负责重启，只调用 `hook` 领取消息，不要再启用第二个守护程序。
+| 环境变量 | 默认值 | 用途 |
+| --- | --- | --- |
+| `REPLY_MODE` | `run` 用 `echo`，`start` 和 `restart` 用 `queue` | 选择回声测试或待办队列 |
+| `MUSE_WEIXIN_STATE_DIR` | 项目下的 `.state/` | 保存凭证、队列、提醒和下载缓存。目录权限设为 `0700` |
+| `MUSE_WEIXIN_OUTBOX` | 项目下的 `outbox/` | 指定独立的发送目录，不能与状态目录重叠 |
+| `MUSE_WHISPER_MODEL` | 未设置 | 本机 Whisper 多语言模型文件路径，程序不会自动下载 |
+| `MUSE_WHISPER_CLI` | 从 PATH 查找 `whisper-cli` | 指定可信的本地转写程序 |
+| `MUSE_WEIXIN_NATIVE_VOICE` | 关闭 | 仅供手动测试原生语音，设为 `1` 后仍需显式传入 `--native` |
 
-## 支持范围
+凭证和队列内容以明文保存在本机。不要使用共享网盘存放状态，不要把状态目录、二维码、PIN、Hook 输出或聊天正文贴到 Issue。详见[安全与隐私](SECURITY.md)。
 
-只处理本人私聊，暂不支持群聊、代发给其他人或多个主机共用状态。队列模式包含“正在输入”提示。自动生成回复仍需宿主注册 Hook。原生引用和语音气泡属于实验功能。
+## 故障排查
 
-桥接使用 Node.js 内置 API、`qrcode` 和 [silk-wasm](https://github.com/idranme/silk-wasm)，基于腾讯 [openclaw-weixin 公开协议](https://github.com/Tencent/openclaw-weixin/blob/main/docs/protocol_zh_CN.md) 独立实现。通过 iLink 长轮询收信，媒体按协议与微信 CDN 传输。项目与腾讯无隶属关系，服务可用性受上游协议和账号状态影响。
+先运行 `node src/cli.mjs doctor`。如需查看具体待办，在本机运行 `node src/cli.mjs pending --json`。本地有凭证、轮询成功和手机收到回复需要分别验证。
 
-## 开发
+| 现象 | 检查与处理 |
+| --- | --- |
+| 收到“回声测试” | 使用 `REPLY_MODE=queue node src/cli.mjs restart` 切换到队列模式，再发一条新消息 |
+| 轮询正常，Muse 没有回复 | 检查最近 Hook 调用和领取时间。核对脚本路径和状态目录，确认定时任务能在 PATH 中找到 `node`。若已领取，检查宿主是否唤醒 Agent 并调用了回复命令 |
+| 提示领取凭证过期 | 停止当前任务，不要用 `send` 绕过。处理超过 5 分钟时应在到期前用 `renew` 续期，详见[恢复规则](examples/muse-hook.md#恢复规则) |
+| 提示原生语音实验未开启、未发送 | 去掉 `--native`，在原领取凭证仍有效时发送 WAV 附件 |
+| 待办处于 `unknown` 或 `failed` | 先核对微信记录及其他已执行的操作。确认完成用 `node src/cli.mjs resolve <id> sent`。确认可安全重做才用 `node src/cli.mjs resolve <id> retry` |
+| 微信接口返回 `-14` | 会话暂停一小时，期间停止新领取和收发。重启会保留暂停时间，取得新授权后可恢复 |
 
-运行 `npm ci --ignore-scripts` 和 `npm test`。测试使用临时目录、模拟账号和模拟网络，不需要真实扫码。`node scripts/check-package.mjs` 会核对 npm 打包白名单、版本号和文档相对链接。欢迎附带回归用例的 PR。报告问题时请只提供脱敏后的重现步骤、操作系统和 Node.js 版本。
+<details>
+<summary>队列容量、重试与本地状态</summary>
 
-发布前应在专用测试绑定上完成实机验收。核对扫码与 PIN、两条私聊分别只回复一次、图片与文件可打开、MP4 可播放、语音与引用在手机上的表现。再验证 Muse 定时唤醒、暂停和恢复、断线重连、计划只发一次、退出后旧领取凭证不能继续使用。测试内容请使用无隐私的样例。
+- `account.json` 保存当前凭证。`accounts/` 按 Bot 和本人身份保存游标、上下文、最近 4096 个消息 ID、待办和统计。`inbox.jsonl` 是待办快照，`runtime.json` 保存进程状态。
+- 单账号队列上限为 1000 条或 16 MiB。达到上限会暂缓整批接收并保留游标。生成中的消息等完整后再入队，异常条目会跳过并计数。缺少消息 ID 时根据消息内容等字段去重，完全相同的消息可能合并。
+- 轮询短暂失败后等待 2 秒，连续失败 3 次后等待 30 秒。由外部服务管理监听进程时，使用不带 `--ensure-running` 的 `hook`，避免重复守护。
+- 重新授权同一账号后保留待办和定时计划。旧领取凭证失效，已领取或正在发送的任务进入 `unknown`。
+- 今日统计按本机日期计算。收到数只含过滤和去重后的消息。已回复数包括回声、成功的任务回复和人工确认，独立 `send` 不计入。
 
-[变更记录](CHANGELOG.md) · [MIT License](LICENSE)
+</details>
+
+## 开发与贡献
+
+```sh
+npm ci --ignore-scripts
+npm test
+node scripts/check-package.mjs
+```
+
+GitHub Actions 在 Node.js 22、24 和 26 上运行测试，检查 npm 打包文件、版本号和文档相对链接。欢迎提交带回归测试的 Pull Request。
+
+- [报告问题](https://github.com/loong0306/muse-weixin-bridge/issues/new)时，请附操作系统、Node.js 和桥接版本、脱敏的复现步骤、预期行为及实际结果。涉及安全问题请按[私密报告流程](SECURITY.md#报告问题)联系维护者。
+- 发布前请用专用测试绑定和无隐私样例验证扫码、PIN、连续消息逐条回复、媒体播放、引用展示、Muse 唤醒、断线恢复、提醒去重及退出后旧领取凭证失效。
+
+项目基于腾讯 [openclaw-weixin 公开协议](https://github.com/Tencent/openclaw-weixin/blob/main/docs/protocol_zh_CN.md) 独立实现，使用 Node.js、`qrcode` 和 [silk-wasm](https://github.com/idranme/silk-wasm)，与腾讯无隶属关系。项目采用 [MIT 许可证](LICENSE)。
