@@ -1,27 +1,29 @@
 #!/usr/bin/env node
 import fs from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
 import { clientFor, requireActive } from "./session.mjs";
 import { quotedReply, validateText, MAX_TEXT_BYTES } from "./content.mjs";
 import { outboundMedia, retrieve } from "./media.mjs";
 import { addSchedule, changeSchedule, listSchedules, tick } from "./schedule.mjs";
 import { BridgeError, diagnostic } from "./errors.mjs";
-import { account, init, update } from "./state.mjs";
+import { account, file, init, update } from "./state.mjs";
 import { claimNext, owned, publicJob, recover, reply, resolve } from "./queue.mjs";
 import { exclusive, logout, modeFor, runtime, start, stop } from "./runtime.mjs";
 import { login } from "./login.mjs";
 import { listen } from "./listener.mjs";
 import { report } from "./status.mjs";
 
-const help = `muse-weixin-bridge 0.4.1
+const help = `muse-weixin-bridge 0.5.0
   login | logout                    扫码登录或移除本机凭证
   run                               前台回声测试，REPLY_MODE=queue 切换到队列
   start | stop | restart            管理后台监听，默认使用 queue
   status | doctor [--json]          查看进程、收发统计和轮询健康状态
   pending [--json]                  查看当前账号的未完成消息
-  hook [--ensure-running]           领取一条，空闲时不输出
-  reply <id> [--claim <key>] [--quote | --native-quote] <文本或 --stdin>
-  reply-image | reply-file | reply-video <id> [--claim <key>] <outbox 文件>
-  reply-voice <id> [--claim <key>] <outbox WAV 或 SILK>  回复 WAV 附件
+  hook [--ensure-running] [--wait-ms <0..30000>]  空闲时可短暂等待新消息
+  reply <id> [--claim <key> [--next]] [--quote | --native-quote] <文本或 --stdin>
+  reply-image | reply-file | reply-video <id> [--claim <key> [--next]] <outbox 文件>
+  reply-voice <id> [--claim <key> [--next]] <outbox WAV 或 SILK>  回复 WAV 附件
+  --next 仅在回复成功后尝试领取下一条，输出含 sent 和 next 的私密 JSON
   download <id> <附件序号> --claim <key> [--raw]
   transcribe <id> <语音附件序号> --claim <key>
   protect <id> <key>                在执行外部操作前阻止自动重做
@@ -65,9 +67,15 @@ async function outgoing(command, [id, ...words]) {
     claim = words.shift();
     requireArgs(claim);
   }
+  const takeNext = operation === "reply" && words[0] === "--next";
+  if (takeNext) {
+    requireArgs(claim);
+    words.shift();
+  }
   const quote = kind === "text" && operation === "reply" &&
     ["--quote", "--native-quote"].includes(words[0]) && words.shift();
   const native = kind === "voice" && words[0] === "--native";
+  requireArgs(!takeNext || !native);
   if (native && process.env.MUSE_WEIXIN_NATIVE_VOICE !== "1") {
     throw new BridgeError("原生语音实验未开启，未发送。请去掉 --native 发送 WAV 附件");
   }
@@ -96,11 +104,12 @@ async function outgoing(command, [id, ...words]) {
     await deliver({ contextToken });
     if (native) return console.log("原生语音接口已受理，送达未确认，请在手机上核对。不会自动补发");
   } else {
-    const state = await reply(a, id, claim, deliver, { requireConfirmation: native });
-    if (state === "unknown") {
+    const result = await reply(a, id, claim, deliver, { requireConfirmation: native, takeNext });
+    if (result === "unknown") {
       process.exitCode = 1;
       return console.error("原生语音接口已受理，待办为 unknown。请先在手机上核对，再用 resolve <id> sent 或 retry 处理");
     }
+    if (takeNext) return console.log(JSON.stringify(result));
   }
   console.log(quote === "--native-quote" ? "接口已确认，请在手机核对原生展示" : "已发送");
 }
@@ -136,16 +145,37 @@ async function schedule([action, arg, ...rest]) {
   return update(a, data => changeSchedule(data, arg, rest[0]));
 }
 
-async function hook(watchdog) {
+// The snapshot is atomically replaced when jobs change. Use its metadata
+// only as a wake-up signal. Claims always go through the locked queue.
+function inboxStamp() {
+  const info = fs.statSync(file("inbox.jsonl"), { bigint: true, throwIfNoEntry: false });
+  return info && `${info.ino}:${info.mtimeNs}`;
+}
+
+async function hook(args) {
+  const watchdog = args[0] === "--ensure-running";
+  if (watchdog) args.shift();
+  requireArgs(!args.length || (args.length === 2 && args[0] === "--wait-ms" &&
+    /^\d{1,5}$/.test(args[1]) && Number(args[1]) <= 30_000));
+  const waitMs = Number(args[1] ?? 0);
   if (watchdog && !(await start("queue", true))) return;
   const a = account();
-  const job = await update(a, data => {
+  const check = () => update(a, data => {
     const state = runtime();
     if (state.pid && state.mode !== "queue") throw new BridgeError("请先停止回声测试或登录");
-    if (watchdog && (!state.watch || state.stopping)) return null;
-    return claimNext(data);
+    if (watchdog && (!state.watch || state.stopping)) return {};
+    const job = claimNext(data);
+    if (!waitMs || job || data.health.pausedUntil > Date.now() ||
+        data.jobs.some(j => ["pending", "claimed", "sending"].includes(j.state))) return { job };
+    return { idle: true, stamp: inboxStamp() };
   });
-  if (job) console.log(JSON.stringify(job));
+  const deadline = performance.now() + waitMs;
+  let result = await check();
+  while (result.idle && performance.now() < deadline) {
+    await delay(Math.min(100, deadline - performance.now()));
+    if (inboxStamp() !== result.stamp) result = await check();
+  }
+  if (result.job) console.log(JSON.stringify(result.job));
 }
 
 async function main([command, ...args]) {
@@ -203,8 +233,7 @@ async function main([command, ...args]) {
       return console.log(JSON.stringify(jobs, null, none ? 2 : 0));
     }
     case "hook":
-      requireArgs(none || (args.length === 1 && arg === "--ensure-running"));
-      return hook(!none);
+      return hook(args);
     case "protect":
     case "renew":
     case "release":

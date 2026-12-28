@@ -38,6 +38,16 @@ test("echo and replay never enter queue and empty cursor cannot clear progress",
   assert.equal(data.jobs.length, 0);
 });
 
+test("inbound delay is optional and ignores invalid, future or second-based timestamps", () => {
+  const data = fresh();
+  const now = 1800000000000;
+  const times = [now - 250, String(now - 75), now + 1, now / 1000, null, { toString: 1 }, undefined];
+  const msgs = times.map((create_time_ms, i) => ({ ...message(i + 1), create_time_ms }));
+  const jobs = ingest(data, { msgs }, "me", "queue", now);
+  assert.deepEqual(jobs.map(j => j.inboundMs), [250, 75, undefined, undefined, undefined, undefined, undefined]);
+  assert.ok(!("inboundMs" in publicJob(jobs[0])));
+});
+
 test("missing message_id uses a stable key and pending IDs outlive the dedup window", () => {
   const data = fresh();
   const msgs = [{ ...message(undefined), seq: 100 }, { ...message(undefined), seq: 101 }];

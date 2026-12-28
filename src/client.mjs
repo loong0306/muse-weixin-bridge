@@ -9,8 +9,8 @@ import { BridgeError, checkResponse, diagnostic, NotSent } from "./errors.mjs";
 export const DEFAULT_BASE_URL = "https://ilinkai.weixin.qq.com";
 // Protocol doc: other hosts must prefix channel_version with the
 // openclaw-weixin three-part version, own version goes in the suffix.
-export const CHANNEL_VERSION = "3.0.1/muse-weixin-bridge-0.4.1";
-export const BOT_AGENT = "MuseWeixinBridge/0.4.1";
+export const CHANNEL_VERSION = "3.0.1/muse-weixin-bridge-0.5.0";
+export const BOT_AGENT = "MuseWeixinBridge/0.5.0";
 const ILINK_APP_ID = "bot";
 // iLink-App-ClientVersion: 0x00MMNNPP of the channel version (3.0.1).
 const ILINK_CLIENT_VERSION = String((3 << 16) | (0 << 8) | 1);

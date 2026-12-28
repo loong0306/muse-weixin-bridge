@@ -79,7 +79,7 @@ function setup(t) {
     }
     const shell = args[0] === "shell";
     const pending = exec(shell ? "sh" : process.execPath,
-      shell ? ["examples/muse-hook.sh"] : ["src/cli.mjs", ...args], { cwd, env, timeout: 10000 });
+      shell ? ["examples/muse-hook.sh", ...args.slice(1)] : ["src/cli.mjs", ...args], { cwd, env, timeout: 10000 });
     if (scenario.stdin !== undefined) pending.child.stdin.end(scenario.stdin);
     const { stdout, stderr } = await pending;
     assert.doesNotMatch(stdout + stderr, /private-|secretQR|privateLink|ctx-/);
@@ -152,6 +152,115 @@ test("concurrent hooks and duplicate replies deliver once using the original mes
   await cli(["ack", "12", next.claim]);
   assert.deepEqual(await jobs(), []);
   assert.equal(await cli(["hook"]), "");
+});
+
+test("waiting Hook releases the lock, notices an arrival and claims it before the next tick", async t => {
+  const { cli, queue, status, jobs } = setup(t);
+  const waiting = cli(["hook", "--wait-ms", "4000"]);
+  for (let n = 0; n < 40 && !(await status()).lastHookAt; n++) await delay(20);
+  assert.ok((await status()).lastHookAt);
+  await queue("18446744073709551614");
+  const job = JSON.parse(await waiting);
+  assert.equal(job.messageId, "18446744073709551614");
+  assert.equal(job.attempts, 1);
+  assert.equal(await cli(["hook", "--wait-ms", "30000"]), "");
+  assert.equal((await jobs()).length, 1);
+  assert.ok((await status()).claimedForMs >= 0);
+});
+
+test("idle Hook times out silently and invalid wait options cannot claim or start a listener", async t => {
+  const { cli, queue, jobs, calls } = setup(t);
+  const start = performance.now();
+  assert.equal(await cli(["hook", "--wait-ms", "150"]), "");
+  assert.ok(performance.now() - start >= 140);
+  await queue(1);
+  const count = calls("getupdates").length;
+  for (const value of ["", "-1", "1.5", "30001", "NaN"]) {
+    await assert.rejects(cli(["shell", "--wait-ms", value]), /参数错误/);
+  }
+  assert.equal(calls("getupdates").length, count);
+  assert.equal((await jobs())[0].attempts, 0);
+  assert.equal(JSON.parse(await cli(["hook", "--wait-ms", "0"])).messageId, "1");
+});
+
+test("reply --next drains arrivals one at a time despite racing Hooks, with private per-stage timings", async t => {
+  const { cli, queue, status, jobs, calls, outbox, modify } = setup(t);
+  const incoming = batch(1);
+  incoming.msgs[0].create_time_ms = Date.now() - 100;
+  await cli(["run"], { mode: "queue", batches: [incoming] });
+  modify(data => { data.jobs[0].at = new Date(Date.now() - 3000).toISOString(); });
+  const first = JSON.parse(await cli(["hook"]));
+  await queue(2, 3);
+  await cli(["renew", "1", first.claim]);
+  const [line, ...hooks] = await Promise.all([
+    cli(["reply", "1", "--claim", first.claim, "--next", "--quote", "--stdin"], { stdin: "first" }),
+    ...Array.from({ length: 4 }, () => cli(["hook"])),
+  ]);
+  assert.ok(hooks.every(output => !output));
+  const { sent, next: second } = JSON.parse(line);
+  assert.equal(sent, true);
+  assert.equal(second.messageId, "2");
+  assert.equal(second.text, "inbound-2");
+  assert.notEqual(second.claim, first.claim);
+  assert.deepEqual((await jobs()).map(j => j.state), ["claimed", "pending"]);
+  const afterFirst = await status();
+  assert.equal(afterFirst.lastReplyTiming.source, "hook");
+  assert.ok(afterFirst.lastReplyTiming.inboundMs >= 100);
+  assert.ok(afterFirst.lastReplyTiming.queueMs >= 3000);
+  assert.ok(afterFirst.lastReplyTiming.processingMs > 0);
+  assert.ok(afterFirst.lastReplyTiming.sendMs >= 0);
+  assert.doesNotMatch(JSON.stringify(afterFirst), /inbound-|messageId|contextToken/);
+  assert.ok(!JSON.stringify(afterFirst).includes(second.claim));
+  const source = path.join(outbox, "file.txt");
+  fs.writeFileSync(source, "example");
+  const file = await cli(["reply-file", "2", "--claim", second.claim, "--next", source]);
+  const third = JSON.parse(file).next;
+  assert.equal(third.messageId, "3");
+  const last = await cli(["reply", "3", "--claim", third.claim, "--next", "last"]);
+  assert.deepEqual(JSON.parse(last), { sent: true, next: null });
+  const afterLast = await status();
+  assert.equal(afterLast.lastHookAt, afterFirst.lastHookAt);
+  assert.equal(afterLast.lastReplyTiming.source, "next");
+  assert.equal(afterLast.lastReplyTiming.inboundMs, null);
+  assert.equal(afterLast.lastReplyTiming.at, afterLast.lastReplyAt);
+  assert.equal(afterLast.today.replied, 3);
+  assert.equal(afterLast.claimedForMs, null);
+  assert.deepEqual(calls("sendmessage").map(b => b.msg.context_token), ["ctx-1", "ctx-2", "ctx-3"]);
+  assert.equal(calls("sendmessage")[0].msg.item_list[0].text_item.text, "> inbound-1\nfirst");
+  assert.deepEqual(await jobs(), []);
+});
+
+test("continuation requires a claim and never takes another job on rejection or unknown delivery", async t => {
+  const { cli, queue, jobs, calls, status } = setup(t);
+  await queue(1, 2, 3);
+  await assert.rejects(cli(["reply", "1", "--next", "test"]));
+  const first = JSON.parse(await cli(["hook"]));
+  await assert.rejects(cli(["reply-voice", "1", "--claim", first.claim, "--next", "--native", "test.wav"],
+    { nativeVoice: "1" }), /参数错误/);
+  assert.equal(calls("sendmessage").length, 0);
+  await assert.rejects(cli(["reply", "1", "--claim", first.claim, "--next", "test"], { send: "timeout" }), /unknown/);
+  assert.deepEqual((await jobs()).map(j => j.state), ["unknown", "pending", "pending"]);
+  const second = JSON.parse(await cli(["hook"]));
+  await assert.rejects(cli(["reply", "2", "--claim", second.claim, "--next", "test"], { send: "reject" }), /pending/);
+  assert.equal(await cli(["hook"]), "");
+  assert.deepEqual((await jobs()).map(j => j.attempts), [1, 1, 0]);
+  assert.equal((await status()).lastReplyTiming, null);
+});
+
+test("reply --next respects a retry barrier and manual stop", async t => {
+  const { cli, queue, jobs, modify } = setup(t);
+  await queue(1, 2, 3);
+  const first = JSON.parse(await cli(["hook"]));
+  modify(data => { data.jobs[1].retryAt = Date.now() + 60000; });
+  const result = await cli(["reply", "1", "--claim", first.claim, "--next", "first"]);
+  assert.deepEqual(JSON.parse(result), { sent: true, next: null });
+  assert.deepEqual((await jobs()).map(j => j.state), ["pending", "pending"]);
+  modify(data => { delete data.jobs[0].retryAt; });
+  const second = JSON.parse(await cli(["hook"]));
+  await cli(["stop"]);
+  const last = await cli(["reply", "2", "--claim", second.claim, "--next", "second"]);
+  assert.equal(JSON.parse(last).next, null);
+  assert.equal((await jobs())[0].attempts, 0);
 });
 
 test("unknown delivery is not retried, explicit business failure has bounded delay", async t => {

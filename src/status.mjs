@@ -40,6 +40,7 @@ export function inspect() {
     issues.push("account.json 权限过宽，请设置为 0600");
   }
   const oldestAt = data?.jobs[0]?.at ?? null;
+  const claimed = data?.jobs.find(job => job.state === "claimed");
   return {
     node: process.version, loggedInLocally: Boolean(a), running, pid: running ? state.pid : null,
     mode: running ? state.mode : null, startedAt: running ? state.startedAt : null,
@@ -48,6 +49,8 @@ export function inspect() {
     retryAt: health.retryAt ? new Date(health.retryAt).toISOString() : null,
     pausedUntil: health.pausedUntil > Date.now() ? new Date(health.pausedUntil).toISOString() : null,
     lastHookAt: data?.lastHookAt ?? null, lastClaimAt: data?.lastClaimAt ?? null,
+    claimedForMs: claimed?.claimedAt != null ? Math.max(0, Date.now() - claimed.claimedAt) : null,
+    lastReplyTiming: data?.lastReplyTiming ?? null,
     lastReplyAt: data?.lastReplyAt ?? null, rejectedMessages: data?.rejectedMessages ?? 0,
     schedules, lastScheduledAt: data?.lastScheduledAt ?? null,
     today: daily(data ?? {}), counts, oldestAt, legacyBackup: fs.existsSync(file("legacy-v1")), issues,
@@ -56,6 +59,7 @@ export function inspect() {
 
 export function report(doctor, json) {
   const s = inspect();
+  const timing = s.lastReplyTiming;
   if (json) console.log(JSON.stringify(s));
   else {
     console.log([
@@ -68,7 +72,13 @@ export function report(doctor, json) {
       s.oldestAt && "最早待办    " + s.oldestAt,
       "最近 Hook   " + (s.lastHookAt ?? "无"),
       s.lastClaimAt && "最近领取    " + s.lastClaimAt,
+      s.claimedForMs != null && `当前任务    已领取 ${Math.floor(s.claimedForMs / 1000)} 秒`,
       s.lastReplyAt && "最近完成    " + s.lastReplyAt,
+      timing && `最近计时    ${timing.at}（${timing.source === "next" ? "连续领取" : "Hook"}）`,
+      timing && [
+        timing.inboundMs != null && `微信到入队约 ${timing.inboundMs} ms`,
+        `入队到领取 ${timing.queueMs} ms`, `领取到发送 ${timing.processingMs} ms`, `发送 ${timing.sendMs} ms`,
+      ].filter(Boolean).join("    "),
       s.rejectedMessages && "异常消息    累计跳过 " + s.rejectedMessages,
       `定时任务    等待 ${s.schedules.pending}    发送中 ${s.schedules.sending}    待核对 ${s.schedules.unknown + s.schedules.failed + s.schedules.missed}`,
       s.pausedUntil && "会话暂停至  " + s.pausedUntil,

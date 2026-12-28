@@ -4,6 +4,7 @@ import { parseItems } from "./content.mjs";
 import { BridgeError, checkResponse, NotSent, diagnostic } from "./errors.mjs";
 import { alive, update } from "./state.mjs";
 import { requireActive } from "./session.mjs";
+import { runtime } from "./runtime.mjs";
 
 export const LEASE_MS = 5 * 60_000;
 const MAX_ATTEMPTS = 3;
@@ -55,6 +56,11 @@ export function ingest(data, response, userId, mode, now = Date.now()) {
     if (contextToken) context = contextToken;
     const job = { messageId, from: userId, at: new Date(now).toISOString(), ...content, contextToken,
       state: "pending", attempts: 0 };
+    // Optional upstream timestamp. Ignore absent, second-based and future
+    // values. The difference also includes any skew between clocks.
+    const timestamp = msg.create_time_ms;
+    const created = typeof timestamp === "string" && /^\d{13}$/.test(timestamp) ? Number(timestamp) : timestamp;
+    if (Number.isSafeInteger(created) && created >= 1e12 && created <= now) job.inboundMs = now - created;
     seen.add(messageId);
     accepted.push(job);
   }
@@ -83,6 +89,8 @@ function postpone(job, now) {
   job.state = job.protected ? "unknown" : job.attempts >= MAX_ATTEMPTS ? "failed" : "pending";
   if (job.state === "pending") job.retryAt = now + 10_000 * job.attempts;
   delete job.claim;
+  delete job.claimedAt;
+  delete job.claimedBy;
   delete job.until;
   delete job.pid;
 }
@@ -103,17 +111,19 @@ export function publicJob({ messageId, at, text, media, state, attempts, retryAt
   return { messageId, at, text, media, state, attempts, retryAt, until, quote, attachments: files, protected: marked };
 }
 
-export function claimNext(data, now = Date.now()) {
-  data.lastHookAt = new Date(now).toISOString();
+export function claimNext(data, now = Date.now(), source = "hook") {
+  if (source === "hook") data.lastHookAt = new Date(now).toISOString();
   if (data.health.pausedUntil > now) return null;
   recover(data, now);
   if (data.jobs.some(j => ["claimed", "sending"].includes(j.state))) return null;
   const job = data.jobs.find(j => j.state === "pending");
   if (!job || job.retryAt > now) return null;
-  data.lastClaimAt = data.lastHookAt;
+  data.lastClaimAt = new Date(now).toISOString();
   job.state = "claimed";
   job.attempts++;
   job.claim = randomUUID();
+  job.claimedAt = now;
+  job.claimedBy = source;
   job.until = now + LEASE_MS;
   delete job.retryAt;
   return { ...publicJob(job), claim: job.claim };
@@ -125,10 +135,19 @@ function find(data, id) {
   return job;
 }
 
-function finish(data, job) {
+function finish(data, job, now = Date.now()) {
   data.jobs.splice(data.jobs.indexOf(job), 1);
-  daily(data).replied++;
-  data.lastReplyAt = new Date().toISOString();
+  daily(data, now).replied++;
+  data.lastReplyAt = new Date(now).toISOString();
+}
+
+function recordTiming(data, job, sendStart, sendEnd) {
+  const received = Date.parse(job.at);
+  if (!(received <= job.claimedAt && job.claimedAt <= sendStart && sendStart <= sendEnd)) return;
+  data.lastReplyTiming = {
+    at: data.lastReplyAt, source: job.claimedBy, inboundMs: job.inboundMs ?? null,
+    queueMs: job.claimedAt - received, processingMs: sendStart - job.claimedAt, sendMs: sendEnd - sendStart,
+  };
 }
 
 export function resolve(data, id, decision) {
@@ -170,7 +189,8 @@ export function owned(data, id, claim, action, now = Date.now()) {
 
 // Mark sending durably before calling WeChat. When a request may have reached
 // the server, only explicit human reconciliation can put it back in the queue.
-export async function reply(a, id, claim, send, { requireConfirmation = false } = {}) {
+export async function reply(a, id, claim, send, { requireConfirmation = false, takeNext = false } = {}) {
+  if (takeNext && (!claim || requireConfirmation)) throw new BridgeError("--next 仅适用于已领取且无需人工确认的回复");
   const job = await update(a, data => {
     const now = Date.now();
     requireActive(data, now);
@@ -191,17 +211,29 @@ export async function reply(a, id, claim, send, { requireConfirmation = false } 
   });
   let accepted = false;
   let failure;
+  const sendStart = Date.now();
   try {
     await send(job);
     accepted = true;
   } catch (err) {
     failure = err;
   }
-  const state = await update(a, data => {
+  const sendEnd = Date.now();
+  const result = await update(a, data => {
     const current = find(data, id);
     if (current.state !== "sending" || current.pid !== process.pid) throw new BridgeError("回复状态已变化");
     // An accepted native voice message may never appear on the phone.
-    if (accepted && !requireConfirmation) return finish(data, current);
+    if (accepted && !requireConfirmation) {
+      const now = Date.now();
+      finish(data, current, now);
+      if (claim) recordTiming(data, job, sendStart, sendEnd);
+      if (!takeNext) return;
+      // Finish and claim in the same write. A concurrent Hook must never
+      // receive the same task, or start working on it before this reply.
+      const control = runtime();
+      const stopped = control.stopping || control.watch === false || (control.pid && control.mode !== "queue");
+      return { sent: true, next: stopped ? null : claimNext(data, now, "next") };
+    }
     if (failure instanceof NotSent) postpone(current, Date.now());
     else {
       current.state = "unknown";
@@ -209,6 +241,6 @@ export async function reply(a, id, claim, send, { requireConfirmation = false } 
     }
     return current.state;
   });
-  if (!accepted) throw new BridgeError(`回复失败 (${state})，${diagnostic(failure)}`);
-  return state;
+  if (!accepted) throw new BridgeError(`回复失败 (${result})，${diagnostic(failure)}`);
+  return result;
 }
