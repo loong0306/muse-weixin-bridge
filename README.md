@@ -14,7 +14,7 @@
 
 需要 macOS 或 Linux、Node.js 22 及以上版本、npm，以及可用的微信 ClawBot。自动回复还需要 Muse 能在本机定时执行命令，并根据输出唤醒 Agent。下面两种安装方式任选一种。
 
-### 交给 Muse 安装
+### 👉交给 Muse 安装
 
 将下面这段话发给 Muse。安装步骤和消息处理规则见 [SKILL.md](SKILL.md)。
 
@@ -220,7 +220,9 @@ node scripts/check-package.mjs
 
 GitHub Actions 在 Node.js 22、24 和 26 上运行测试，检查 npm 打包文件、版本号和文档相对链接。欢迎提交带回归测试的 Pull Request。
 
-- [报告问题](https://github.com/loong0306/muse-weixin-bridge/issues/new)时，请附操作系统、Node.js 和桥接版本、脱敏的复现步骤、预期行为及实际结果。涉及安全问题请按[私密报告流程](SECURITY.md#报告问题)联系维护者。
+- [报告问题](https://github.com/loong0306/muse-weixin-bridge/issues/new)时，请附操作系统、Node.js 和桥接版本、脱敏的复现步骤、预期行为及实际结果。
 - 发布前请用专用测试绑定和无隐私样例验证扫码、PIN、连续消息逐条回复、媒体播放、引用展示、Muse 唤醒、断线恢复、提醒去重及退出后旧领取凭证失效。
 
-项目基于腾讯 [openclaw-weixin 公开协议](https://github.com/Tencent/openclaw-weixin/blob/main/docs/protocol_zh_CN.md) 独立实现，使用 Node.js、`qrcode` 和 [silk-wasm](https://github.com/idranme/silk-wasm)，与腾讯无隶属关系。项目采用 [MIT 许可证](LICENSE)。
+项目基于腾讯 [openclaw-weixin 公开协议](https://github.com/Tencent/openclaw-weixin/blob/main/docs/protocol_zh_CN.md) 独立实现
+使用 Node.js、`qrcode` 和 [silk-wasm](https://github.com/idranme/silk-wasm)，与腾讯无隶属关系。
+项目采用 [MIT 许可证](LICENSE)。
