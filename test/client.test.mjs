@@ -15,7 +15,7 @@ import {
 
 test("channel_version follows protocol prefix rule", () => {
   assert.match(CHANNEL_VERSION, /^3\.0\.1\//);
-  assert.equal(buildBaseInfo().bot_agent, "MuseWeixinBridge/0.4.0");
+  assert.equal(buildBaseInfo().bot_agent, "MuseWeixinBridge/0.4.1");
 });
 
 test("headers carry ilink auth fields", () => {
@@ -67,7 +67,7 @@ test("client posts to ilink endpoints with mocked fetch", async () => {
   assert.match(calls[0].url, /ilink\/bot\/getupdates$/);
   const body = JSON.parse(calls[0].opts.body);
   assert.equal(body.get_updates_buf, "buf1");
-  assert.equal(body.base_info.bot_agent, "MuseWeixinBridge/0.4.0");
+  assert.equal(body.base_info.bot_agent, "MuseWeixinBridge/0.4.1");
 });
 
 test("aesEcbPaddedSize and encrypt roundtrip size", () => {

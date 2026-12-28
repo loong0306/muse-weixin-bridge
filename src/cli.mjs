@@ -12,7 +12,7 @@ import { login } from "./login.mjs";
 import { listen } from "./listener.mjs";
 import { report } from "./status.mjs";
 
-const help = `muse-weixin-bridge 0.4.0
+const help = `muse-weixin-bridge 0.4.1
   login | logout                    扫码登录或移除本机凭证
   run                               前台回声测试，REPLY_MODE=queue 切换到队列
   start | stop | restart            管理后台监听，默认使用 queue
@@ -21,7 +21,7 @@ const help = `muse-weixin-bridge 0.4.0
   hook [--ensure-running]           领取一条，空闲时不输出
   reply <id> [--claim <key>] [--quote | --native-quote] <文本或 --stdin>
   reply-image | reply-file | reply-video <id> [--claim <key>] <outbox 文件>
-  reply-voice <id> [--claim <key>] [--native] <outbox WAV 或 SILK>
+  reply-voice <id> [--claim <key>] <outbox WAV 或 SILK>  回复 WAV 附件
   download <id> <附件序号> --claim <key> [--raw]
   transcribe <id> <语音附件序号> --claim <key>
   protect <id> <key>                在执行外部操作前阻止自动重做
@@ -29,10 +29,13 @@ const help = `muse-weixin-bridge 0.4.0
   resolve <id> sent|retry           人工核对发送或处理结果
   send <@me 或 userId> <文本或 --stdin>
   send-image | send-file | send-video <@me 或 userId> <outbox 文件>
-  send-voice <@me 或 userId> [--native] <outbox WAV 或 SILK>
+  send-voice <@me 或 userId> <outbox WAV 或 SILK>        发送 WAV 附件
   schedule add <带时区的 ISO 时间> [--every 1h] <文本或 --stdin>
   schedule list [--text] | schedule cancel <计划 ID>
-  schedule tick | schedule resolve <计划 ID> sent|retry`;
+  schedule tick | schedule resolve <计划 ID> sent|retry
+
+  原生语音仅供手动测试。设置 MUSE_WEIXIN_NATIVE_VOICE=1 后才可在语音路径前加 --native。
+  手机可能收不到原生语音。原生回复需核对后用 resolve 处理，不会自动补发。`;
 
 function requireArgs(ok) {
   if (!ok) throw new BridgeError("参数错误，运行 --help 查看用法");
@@ -56,26 +59,29 @@ function readText(words) {
 async function outgoing(command, [id, ...words]) {
   requireArgs(id);
   const [operation, kind = "text"] = command.split("-");
-  const a = account();
-  const client = clientFor(a);
   let claim;
   if (operation === "reply" && words[0] === "--claim") {
     words.shift();
     claim = words.shift();
     requireArgs(claim);
   }
-  if (operation === "send" && id !== "@me" && id !== a.ilinkUserId) {
-    throw new BridgeError("仅支持向登录本人发送");
-  }
   const quote = kind === "text" && operation === "reply" &&
     ["--quote", "--native-quote"].includes(words[0]) && words.shift();
   const native = kind === "voice" && words[0] === "--native";
+  if (native && process.env.MUSE_WEIXIN_NATIVE_VOICE !== "1") {
+    throw new BridgeError("原生语音实验未开启，未发送。请去掉 --native 发送 WAV 附件");
+  }
   if (native) words.shift();
   if (kind !== "text") requireArgs(words.length === 1 && words[0]);
+  const a = account();
+  if (operation === "send" && id !== "@me" && id !== a.ilinkUserId) {
+    throw new BridgeError("仅支持向登录本人发送");
+  }
+  const client = clientFor(a);
   const content = kind === "text" ? { text: readText(words) } : await outboundMedia(kind, words[0], native);
   const deliver = job => {
     const params = { to: a.ilinkUserId, contextToken: job.contextToken, ...content };
-    if (kind === "voice" && native) return client.sendVoice(params);
+    if (native) return client.sendVoice(params);
     if (kind === "file" || kind === "voice") return client.sendFile(params);
     if (kind === "image") return client.sendImage(params);
     if (kind === "video") return client.sendVideo(params);
@@ -88,10 +94,15 @@ async function outgoing(command, [id, ...words]) {
       return data.context;
     });
     await deliver({ contextToken });
+    if (native) return console.log("原生语音接口已受理，送达未确认，请在手机上核对。不会自动补发");
   } else {
-    await reply(a, id, claim, deliver);
+    const state = await reply(a, id, claim, deliver, { requireConfirmation: native });
+    if (state === "unknown") {
+      process.exitCode = 1;
+      return console.error("原生语音接口已受理，待办为 unknown。请先在手机上核对，再用 resolve <id> sent 或 retry 处理");
+    }
   }
-  console.log(native || quote === "--native-quote" ? "接口已确认，请在手机核对原生展示" : "已发送");
+  console.log(quote === "--native-quote" ? "接口已确认，请在手机核对原生展示" : "已发送");
 }
 
 async function schedule([action, arg, ...rest]) {

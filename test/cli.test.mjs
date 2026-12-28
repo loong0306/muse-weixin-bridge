@@ -72,6 +72,7 @@ function setup(t) {
       TRACE: trace, SCENARIO: JSON.stringify(scenario),
     };
     if (scenario.mode) env.REPLY_MODE = scenario.mode;
+    if (scenario.nativeVoice !== undefined) env.MUSE_WEIXIN_NATIVE_VOICE = scenario.nativeVoice;
     if (scenario.whisper) {
       env.MUSE_WHISPER_CLI = scenario.whisper;
       env.MUSE_WHISPER_MODEL = path.join(root, "test model.bin");
@@ -477,27 +478,82 @@ test("exported files must be direct, unlinked children of the outbox", async t =
   assert.equal(calls("getuploadurl").length, 0);
 });
 
-test("voice defaults to WAV, native sends SILK explicitly, and video reply uses original context", async t => {
+test("disabled native voice never uploads or consumes a claim, which can still send one WAV", async t => {
+  const { cli, calls, outbox, queue, jobs, status } = setup(t);
+  const wav = path.join(outbox, "test.wav");
+  fs.writeFileSync(wav, wavFromPcm(Buffer.alloc(16000)));
+  const blocked = /原生语音.*未发送.*去掉 --native/;
+  for (const nativeVoice of [undefined, "0", "true", " 1"]) {
+    await assert.rejects(cli(["send-voice", "@me", "--native", wav], { nativeVoice }), blocked);
+  }
+  await queue(5);
+  await assert.rejects(cli(["reply-voice", "5", "--native", wav]), blocked);
+  assert.equal((await jobs())[0].attempts, 0);
+  const task = JSON.parse(await cli(["hook"]));
+  const args = ["reply-voice", "5", "--claim", task.claim];
+  const before = await jobs();
+  await assert.rejects(cli([...args, "--native", wav]), blocked);
+  assert.deepEqual(await jobs(), before);
+  assert.equal(calls("getuploadurl").length, 0);
+  assert.equal(calls("sendmessage").length, 0);
+  await cli([...args, wav]);
+  assert.deepEqual(calls("getuploadurl").map(b => b.media_type), [3]);
+  assert.deepEqual(calls("sendmessage").map(b => b.msg.item_list[0].file_item.file_name), ["voice.wav"]);
+  assert.deepEqual(await jobs(), []);
+  assert.equal((await status()).today.replied, 1);
+});
+
+test("voice requires both opt-ins for SILK and video reply uses original context", async t => {
   const { cli, calls, outbox, queue, jobs } = setup(t);
   const wav = path.join(outbox, "test.wav");
   fs.writeFileSync(wav, wavFromPcm(Buffer.alloc(16000)));
   const video = path.join(outbox, "video.mp4");
   fs.writeFileSync(video, Buffer.from("0000ftypisom"));
   await cli(["send-voice", "@me", wav]);
-  await cli(["send-voice", "@me", "--native", wav]);
+  await cli(["send-voice", "@me", wav], { nativeVoice: "1" });
+  const result = await cli(["send-voice", "@me", "--native", wav], { nativeVoice: "1" });
+  assert.match(result, /接口已受理.*手机.*核对/);
+  assert.doesNotMatch(result, /已发送/);
   await queue(5);
   const task = JSON.parse(await cli(["hook"]));
   await cli(["reply-video", "5", "--claim", task.claim, video]);
   const messages = calls("sendmessage").map(b => b.msg);
-  assert.deepEqual(calls("getuploadurl").map(b => b.media_type), [3, 4, 2]);
-  assert.deepEqual(messages.map(m => m.item_list[0].type), [4, 3, 5]);
+  assert.deepEqual(calls("getuploadurl").map(b => b.media_type), [3, 3, 4, 2]);
+  assert.deepEqual(messages.map(m => m.item_list[0].type), [4, 4, 3, 5]);
   assert.equal(messages[0].item_list[0].file_item.file_name, "voice.wav");
-  const voice = messages[1].item_list[0].voice_item;
+  const voice = messages[2].item_list[0].voice_item;
   assert.equal(voice.encode_type, 6);
   assert.equal(voice.playtime, 500);
-  assert.equal(messages[2].context_token, "ctx-5");
-  assert.equal(messages[2].item_list[0].video_item.video_size, 16);
+  assert.equal(messages[3].context_token, "ctx-5");
+  assert.equal(messages[3].item_list[0].video_item.video_size, 16);
   assert.deepEqual(await jobs(), []);
+});
+
+test("accepted native voice replies await manual resolution without retrying or counting delivery", async t => {
+  const { cli, calls, outbox, queue, jobs, status } = setup(t);
+  const wav = path.join(outbox, "test.wav");
+  fs.writeFileSync(wav, wavFromPcm(Buffer.alloc(5960 * 32)));
+  await queue(7, 8);
+  for (const id of ["7", "8"]) {
+    const { claim, messageId } = JSON.parse(await cli(["hook"]));
+    assert.equal(messageId, id);
+    await assert.rejects(cli(["reply-voice", id, "--claim", claim, "--native", wav], { nativeVoice: "1" }),
+      err => err.code === 1 && /接口已受理.*unknown.*核对.*resolve/.test(err.stderr));
+    await assert.rejects(cli(["reply-voice", id, "--claim", claim, wav]));
+  }
+  assert.deepEqual((await jobs()).map(j => j.state), ["unknown", "unknown"]);
+  assert.equal((await status()).today.replied, 0);
+  assert.equal(await cli(["hook"]), "");
+  assert.deepEqual(calls("sendmessage").map(b => b.msg.context_token), ["ctx-7", "ctx-8"]);
+  assert.deepEqual(calls("sendmessage").map(b => b.msg.item_list[0].voice_item.playtime), [5960, 5960]);
+  await cli(["resolve", "7", "sent"]);
+  assert.equal((await status()).today.replied, 1);
+  await cli(["resolve", "8", "retry"]);
+  const retry = JSON.parse(await cli(["hook"]));
+  await cli(["reply-voice", "8", "--claim", retry.claim, wav], { nativeVoice: "1" });
+  assert.deepEqual(calls("sendmessage").map(b => b.msg.item_list[0].type), [3, 3, 4]);
+  assert.deepEqual(await jobs(), []);
+  assert.equal((await status()).today.replied, 2);
 });
 
 test("scheduled tasks are private, scoped to the account, and reconciled after uncertain delivery", async t => {

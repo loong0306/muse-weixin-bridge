@@ -42,6 +42,8 @@ node src/cli.mjs reply-video "$messageId" --claim "$claim" "./outbox/demo.mp4"
 node src/cli.mjs reply-voice "$messageId" --claim "$claim" "./outbox/voice.wav"
 ```
 
+语音回复只用默认 WAV 附件，不加 `--native`，不要在 Hook 中开启原生语音实验。如果提示原生语音实验未开启且未发送，去掉 `--native` 后可用同一有效凭证回复。若原生语音请求已获受理，待办会进入 `unknown`，按下方规则人工核对，禁止自动补发。
+
 成功后 CLI 自动完成该条任务并移除正文。若已通过别的途径明确完成，才使用 `ack`。运行时间长时，每隔约 3 分钟用 `renew` 续期。尚未回复且处理失败时用 `release` 退回。
 
 ```sh

@@ -60,6 +60,15 @@ printf '%s' "$answer" | node src/cli.mjs reply "$messageId" --claim "$claim" --q
 
 文本含引用上限 64 KiB，按 UTF-8 每段最多 3800 字节顺序发送。多段发送中途失败时，已确认的段数会显示在错误中，待办转入 `unknown`。先核对手机记录，避免重复发送。`--quote` 在首段附上可见的原文摘要，最多 160 个字符。实验性的 `--native-quote` 还会在有服务端消息 ID 时提交 `ref_msg`，原生引用样式需要实机确认。
 
+### 发送语音
+
+`send-voice` 和 `reply-voice` 默认只发送一个 `voice.wav` 附件。输入支持 SILK 和 16 kHz、单声道、16 位 PCM WAV，最长 120 秒。日常使用和 Muse 自动回复都请保持默认设置。
+
+微信原生语音有[接口成功但手机未展示的反馈](https://github.com/Tencent/openclaw-weixin/issues/215)。仅在手动测试时，给本次命令设置 `MUSE_WEIXIN_NATIVE_VOICE=1` 并在文件路径前加 `--native`，才会提交最长 60 秒的 SILK 语音。只设环境变量仍发 WAV。只加 `--native` 会在上传前报错，待办和领取凭证保持不变，去掉该参数即可正常发送。
+
+- `send-voice` 的原生语音请求获接口受理后，需自行核对手机。桥接不会自动补发附件。
+- `reply-voice` 的原生语音请求获接口受理后，命令退出码为 1，待办进入 `unknown`，不计入已回复，也不会自动重试。确认手机收到后执行 `node src/cli.mjs resolve <id> sent`。确认未收到且可以重做时，执行 `node src/cli.mjs resolve <id> retry` 重新排队。再次回复请使用默认 WAV 附件。
+
 ## 收取附件与语音
 
 Hook 输出包含 `attachments`，每个附件的 `index` 从 0 开始。`quote` 提供收到的引用摘要或消息 ID。以下命令使用当前任务的 `messageId`、`claim` 和目标附件序号。仅在需要时下载，处理完再回复。
@@ -72,7 +81,6 @@ node src/cli.mjs transcribe "$messageId" 0 --claim "$claim"
 - `download` 输出 JSON，包含私有路径 `path`、字节数、类型及可用的原文件名。程序在 `.state/media/` 生成文件名，普通附件保存为 `.bin`。下载上限 50 MiB。结束领取、重新授权或退出时清理，过期文件在下次队列更新时清理。请勿执行附件。
 - 语音下载默认为 WAV。加 `--raw` 可保留解密后的原始字节，适用于暂不支持的语音编码。`transcribe` 优先返回微信已有转写，否则将音频通过管道交给本机 [whisper.cpp](https://github.com/ggml-org/whisper.cpp) 的 `whisper-cli` 做中文识别。结果带 `source`，值为 `weixin` 或 `whisper`。转写可能有误，重要内容请核实。
 - 本地识别需要另行安装 `whisper-cli`，并将 `MUSE_WHISPER_MODEL` 设为本机多语言模型的绝对路径。程序默认在 PATH 中查找可执行文件，也可设置 `MUSE_WHISPER_CLI` 为可信程序的绝对路径。将这些变量提供给执行转写的进程。桥接不会自动下载模型。
-- 语音输入支持 SILK 和 16 kHz、单声道、16 位 PCM WAV，最长 120 秒。`send-voice` 和 `reply-voice` 默认发送 WAV 文件。路径前加 `--native` 会提交最长 60 秒的 SILK 语音。上游有[接口成功但手机未展示语音的反馈](https://github.com/Tencent/openclaw-weixin/issues/215)，因此原生发送需手动核对，不会自动补发。
 
 ## 定时提醒
 

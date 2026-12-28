@@ -170,7 +170,7 @@ export function owned(data, id, claim, action, now = Date.now()) {
 
 // Mark sending durably before calling WeChat. When a request may have reached
 // the server, only explicit human reconciliation can put it back in the queue.
-export async function reply(a, id, claim, send) {
+export async function reply(a, id, claim, send, { requireConfirmation = false } = {}) {
   const job = await update(a, data => {
     const now = Date.now();
     requireActive(data, now);
@@ -189,18 +189,19 @@ export async function reply(a, id, claim, send) {
     current.pid = process.pid;
     return current;
   });
-  let delivered = false;
+  let accepted = false;
   let failure;
   try {
     await send(job);
-    delivered = true;
+    accepted = true;
   } catch (err) {
     failure = err;
   }
   const state = await update(a, data => {
     const current = find(data, id);
     if (current.state !== "sending" || current.pid !== process.pid) throw new BridgeError("回复状态已变化");
-    if (delivered) return finish(data, current);
+    // An accepted native voice message may never appear on the phone.
+    if (accepted && !requireConfirmation) return finish(data, current);
     if (failure instanceof NotSent) postpone(current, Date.now());
     else {
       current.state = "unknown";
@@ -208,5 +209,6 @@ export async function reply(a, id, claim, send) {
     }
     return current.state;
   });
-  if (!delivered) throw new BridgeError(`回复失败 (${state})，${diagnostic(failure)}`);
+  if (!accepted) throw new BridgeError(`回复失败 (${state})，${diagnostic(failure)}`);
+  return state;
 }
